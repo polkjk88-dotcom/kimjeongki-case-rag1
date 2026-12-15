@@ -1,3 +1,4 @@
+from datetime import datetime
 import json
 import os
 import re
@@ -30,6 +31,8 @@ def get_secret(key: str, default: str = "") -> str:
 LAW_OC = get_secret("LAW_OC")
 GEMINI_API_KEY = get_secret("GEMINI_API_KEY")
 ACCESS_CODE = get_secret("APP_ACCESS_CODE")
+ACCESS_CODES_JSON = get_secret("APP_ACCESS_CODES_JSON")
+USAGE_LOG_WEBHOOK_URL = get_secret("USAGE_LOG_WEBHOOK_URL")
 
 FALLBACK_CASES = [
     {
@@ -61,7 +64,7 @@ STOPWORDS = {
     "진술", "확인", "정황", "대한", "위해", "통해", "기록", "발견",
     "진행", "조사", "판단", "인정", "여부", "부분", "자료", "정보",
     "부인", "진술함", "변소", "사례", "기준", "사람", "상황", "문제",
-    "때문", "정도", "생각", "그냥", "조금", "완전",
+    "때문", "정도", "생각", "그냥", "조금", "완전", "판례", "찾아줘",
 }
 
 HEADERS = {
@@ -74,6 +77,56 @@ def mask_sensitive_text(text: str) -> str:
     text = re.sub(r"\b01[016789]-?\d{3,4}-?\d{4}\b", "[연락처마스킹]", text)
     text = re.sub(r"\b\d{2,6}-\d{2,6}-\d{2,8}\b", "[계좌마스킹]", text)
     return text
+
+
+def parse_user_registry() -> dict[str, dict]:
+    """
+    APP_ACCESS_CODES_JSON 예시:
+    {
+      "CODE-A1": {"user": "동료A", "blocked": false},
+      "CODE-B2": {"user": "동료B", "blocked": true}
+    }
+    """
+    if not ACCESS_CODES_JSON:
+        return {}
+    try:
+        raw = json.loads(ACCESS_CODES_JSON)
+        if isinstance(raw, dict):
+            parsed = {}
+            for code, info in raw.items():
+                c_str = str(code).strip()
+                if not c_str:
+                    continue
+                if isinstance(info, dict):
+                    parsed[c_str] = {
+                        "user": str(info.get("user", c_str)).strip() or c_str,
+                        "blocked": bool(info.get("blocked", False)),
+                    }
+                else:
+                    parsed[c_str] = {"user": str(info).strip() or c_str, "blocked": False}
+            return parsed
+    except Exception:
+        pass
+    return {}
+
+
+def record_usage_event(event_type: str, user_label: str, detail: str = "") -> None:
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    entry = {
+        "time": now_str,
+        "event": event_type,
+        "user": user_label or "익명/미인증",
+        "detail": detail[:160],
+    }
+    if "usage_logs" not in st.session_state:
+        st.session_state["usage_logs"] = []
+    st.session_state["usage_logs"].append(entry)
+
+    if USAGE_LOG_WEBHOOK_URL:
+        try:
+            requests.post(USAGE_LOG_WEBHOOK_URL, json=entry, timeout=5)
+        except Exception:
+            pass
 
 
 def extract_keywords(text: str, limit: int = 6) -> list[str]:
@@ -111,26 +164,37 @@ def summarize_holding(case: dict, max_len: int = 230) -> str:
     return fallback[:max_len].rstrip() + "..."
 
 
-def analyze_case_issues_and_queries(case_input: str) -> tuple[list[str], list[str]]:
-    """일상어 사건 묘사(형사·민사·경제·기술·생활 분쟁 등)에서 핵심 법적 쟁점과 검색어 조합을 추출합니다."""
+def plan_search_from_chat(user_message: str, chat_history: list[dict]) -> dict:
+    """대화 맥락을 반영해 새 판례 검색이 필요한지, 핵심 쟁점과 검색어 조합은 무엇인지 자동 결정합니다."""
+    recent_context = ""
+    for turn in chat_history[-4:]:
+        role_label = "사용자" if turn["role"] == "user" else "어시스턴트"
+        content_preview = (turn.get("content") or "")[:300]
+        recent_context += f"{role_label}: {content_preview}\n"
+
     if GEMINI_API_KEY and HAS_GENAI:
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
             prompt = (
-                "당신은 형사·민사·경제·기술·생활 분쟁을 아우르는 대한민국 판례 리서치 전문가입니다.\n"
-                "사용자가 일상어로 쓴 사건 이야기를 읽고, 해당 사안의 핵심 법적 쟁점과 "
-                "법제처 국가법령정보센터 판례 본문 검색에 적합한 검색어 조합을 만들어 주세요.\n\n"
+                "당신은 대화형 법률·판례 리서치 어시스턴트입니다.\n"
+                "사용자의 새 메시지와 직전 대화 맥락을 보고, 법제처 판례 검색이 필요한지 판단하고 "
+                "핵심 쟁점과 판례 본문 검색어 조합을 자동으로 구성하세요.\n\n"
                 "반드시 아래 JSON 객체 형식으로만 출력하세요.\n"
                 "{\n"
-                '  "issues": ["핵심 쟁점 1", "핵심 쟁점 2", "핵심 쟁점 3"],\n'
+                '  "need_search": true,\n'
+                '  "criminal_focus": false,\n'
+                '  "top_k": 3,\n'
+                '  "issues": ["핵심 쟁점 1", "핵심 쟁점 2"],\n'
                 '  "queries": ["검색어1 검색어2", "검색어3 검색어4", "검색어5 검색어6", "검색어7 검색어8"]\n'
                 "}\n\n"
-                "작성 규칙:\n"
-                "1. issues는 일상어를 법률적 쟁점으로 번역한 짧은 구문(각 25자 내외)으로 최대 3개 작성하세요.\n"
-                "   (예: 고의·범의 인정 여부, 간접사실에 의한 증명, 손해배상 범위 및 인과관계, 계약 해제·원상회복)\n"
-                "2. queries는 각 항목을 판례 판시사항·요지·본문에 자주 쓰이는 법률 용어 2~3단어로 작성하세요.\n"
-                "3. 구어체 문장이나 조사 위주 표현은 피하고, 쟁점의 인정 기준·입증 방법·예외 사유를 포착할 수 있게 구성하세요.\n\n"
-                f"[일상어 사건 내용]\n{case_input}"
+                "규칙:\n"
+                "1. 새 사건·법적 쟁점·판례 요청이 있거나 조건을 바꿔 다시 찾는 대화면 need_search를 true로 두세요.\n"
+                "   단순히 직전 답변에 대한 후속 질문·설명 요청이면 need_search를 false로 둘 수 있습니다.\n"
+                "2. 사용자가 명시적으로 형사사건 위주로 원하거나 형사 범죄 사안이 뚜렷하면 criminal_focus를 true로, "
+                "민사·계약·손해배상·행정·일반 분쟁이 섞이거나 불명확하면 false로 두세요.\n"
+                "3. queries는 판결문 판시사항·요지·본문에 자주 쓰이는 법률 용어 2~3단어로 작성하세요.\n\n"
+                f"[직전 대화 요약]\n{recent_context}\n"
+                f"[사용자 새 입력]\n{user_message}"
             )
             res = client.models.generate_content(
                 model=GEMINI_MODEL,
@@ -139,29 +203,39 @@ def analyze_case_issues_and_queries(case_input: str) -> tuple[list[str], list[st
             match = re.search(r"\{.*\}", res.text or "", re.DOTALL)
             if match:
                 data = json.loads(match.group(0))
-                issues = [
-                    str(x).strip()
-                    for x in data.get("issues", [])
-                    if str(x).strip()
-                ][:3]
+                issues = [str(x).strip() for x in data.get("issues", []) if str(x).strip()][:3]
                 queries = []
                 for q in data.get("queries", []):
                     cleaned = re.sub(r"[\"'.,!?·()\[\]]+", " ", str(q)).strip()
                     cleaned = re.sub(r"\s+", " ", cleaned)[:40]
                     if cleaned and cleaned not in queries:
                         queries.append(cleaned)
+                top_k = int(data.get("top_k", 3) or 3)
+                top_k = max(1, min(5, top_k))
                 if queries:
-                    return issues, queries[:4]
+                    return {
+                        "need_search": bool(data.get("need_search", True)),
+                        "criminal_focus": bool(data.get("criminal_focus", False)),
+                        "top_k": top_k,
+                        "issues": issues,
+                        "queries": queries[:4],
+                    }
         except Exception:
             pass
 
-    kws = extract_keywords(case_input, limit=3)
+    kws = extract_keywords(user_message, limit=3)
     fallback_queries = (
         [f"{kws[0]} {kws[1]}", kws[0]]
         if len(kws) >= 2
         else (kws[:1] or ["판단 기준"])
     )
-    return [], fallback_queries
+    return {
+        "need_search": True,
+        "criminal_focus": False,
+        "top_k": 3,
+        "issues": [],
+        "queries": fallback_queries,
+    }
 
 
 def search_law_prec_list(oc: str, query: str, display: int = 8) -> tuple[list[dict], str]:
@@ -340,11 +414,11 @@ def build_rule_based_summary(
     input_kws = extract_keywords(case_input, limit=6)
     reason_badge = f" — 사유: `{fallback_reason}`" if fallback_reason else ""
     lines = [
-        f"**1. 입력 사안 추출 키워드 (로컬 요약 모드{reason_badge})**\n"
+        f"**입력 사안 키워드 (로컬 요약 모드{reason_badge})**\n"
         + (", ".join(f"`{k}`" for k in input_kws) if input_kws else "핵심 키워드 추출 제한")
     ]
     if matched_cases:
-        lines.append("**2. 상위 판례 판시사항 대조**")
+        lines.append("**상위 판례 판시사항 대조**")
         for c in matched_cases:
             lines.append(
                 f"- **{c.get('court', '')} {c.get('case_no', '')}** ({c.get('title', '')})\n"
@@ -353,234 +427,301 @@ def build_rule_based_summary(
     return "\n\n".join(lines)
 
 
-def analyze_with_gemini(
-    case_input: str, matched_cases: list[dict], issues: list[str] | None = None
+def analyze_conversational_response(
+    user_message: str,
+    matched_cases: list[dict],
+    issues: list[str] | None = None,
+    chat_history: list[dict] | None = None,
 ) -> str:
+    """제미나이나 챗GPT처럼 자연스러운 대화체로 쟁점·판시사항·실무 포인트를 설명하고 후속 질문을 제안합니다."""
     if not HAS_GENAI:
         return build_rule_based_summary(
-            case_input, matched_cases, "google-genai 패키지 미설치(requirements.txt 확인)"
+            user_message, matched_cases, "google-genai 패키지 미설치(requirements.txt 확인)"
         )
     if not GEMINI_API_KEY:
         return build_rule_based_summary(
-            case_input, matched_cases, "GEMINI_API_KEY 미설정(Streamlit Secrets 확인)"
+            user_message, matched_cases, "GEMINI_API_KEY 미설정(Streamlit Secrets 확인)"
         )
 
     try:
         client = genai.Client(api_key=GEMINI_API_KEY)
-        cases_text = "\n\n".join(
-            [
-                f"[{c.get('court', '')} {c.get('case_no', '')} / {c.get('date', '')}] {c.get('title', '')}\n"
-                f"- 참조조문: {c.get('statute', '')}\n"
-                f"- 판시사항: {c.get('holding', '')[:600]}\n"
-                f"- 판결요지: {c.get('summary', '')[:500]}"
-                for c in matched_cases
-            ]
-        )
-        issue_line = f"추출된 쟁점: {', '.join(issues)}\n\n" if issues else ""
+        cases_block = ""
+        if matched_cases:
+            cases_block = "[검색·선별된 판례]\n" + "\n\n".join(
+                [
+                    f"[{c.get('court', '')} {c.get('case_no', '')} / {c.get('date', '')}] {c.get('title', '')}\n"
+                    f"- 참조조문: {c.get('statute', '')}\n"
+                    f"- 판시사항: {c.get('holding', '')[:650]}\n"
+                    f"- 판결요지: {c.get('summary', '')[:500]}"
+                    for c in matched_cases
+                ]
+            )
+
+        history_lines = []
+        for turn in (chat_history or [])[-4:]:
+            who = "사용자" if turn["role"] == "user" else "어시스턴트"
+            history_lines.append(f"{who}: {(turn.get('content') or '')[:280]}")
+        history_text = "\n".join(history_lines)
+
+        issue_text = f"파악된 핵심 쟁점: {', '.join(issues)}\n" if issues else ""
 
         prompt = (
-            "당신은 법률·수사 실무자를 돕는 판례 분석 보조자입니다.\n"
-            "반드시 아래 '선별된 판례'에 포함된 사건번호만 인용하고, 없는 판례를 지어내지 마세요.\n\n"
-            f"{issue_line}[입력된 사건 개요]\n{case_input}\n\n"
-            f"[선별된 판례]\n{cases_text}\n\n"
-            "다음 항목으로 간결하게 정리해 주세요:\n"
-            "1. 본 사안의 핵심 쟁점 및 판시사항 기준 법리\n"
-            "2. 가장 부합하는 판례와 그 이유 (우리 사안과 다를 수 있는 유의점 포함)\n"
-            "3. 사실관계 입증 또는 상대방·피의자 주장 반박·탄핵 시 확인할 포인트"
+            "당신은 제미나이나 챗GPT처럼 자연스럽고 명확하게 대화하는 법률·판례 리서치 어시스턴트입니다.\n"
+            "딱딱한 양식 나열보다 실무자와 대화하듯 매끄럽게 설명하되, 핵심 법리와 판례 근거는 정확히 짚어 주세요.\n"
+            "반드시 아래 '검색·선별된 판례'에 포함된 사건번호만 인용하고, 없는 판례나 사건번호를 지어내지 마세요.\n\n"
+            f"{issue_text}"
+            f"[최근 대화]\n{history_text}\n\n"
+            f"{cases_block}\n\n"
+            f"[사용자 현재 질문/사례]\n{user_message}\n\n"
+            "답변 구성 가이드:\n"
+            "- 먼저 이 사안에서 어떤 쟁점이 핵심인지 자연스럽게 짚어 주세요.\n"
+            "- 선별된 판례의 판시사항을 바탕으로 판단 기준과 우리 사안 적용 시 주의점(반대·구별 포인트 포함)을 설명하세요.\n"
+            "- 마지막에 이어서 물어볼 만한 후속 질문이나 확인 포인트를 한두 줄로 자연스럽게 제안해 주세요."
         )
 
-        response = client.models.generate_content(
+        res = client.models.generate_content(
             model=GEMINI_MODEL,
             contents=prompt,
         )
-        if response.text:
-            return response.text
-        return build_rule_based_summary(case_input, matched_cases, "Gemini 빈 응답 반환")
+        if res.text:
+            return res.text
+        return build_rule_based_summary(user_message, matched_cases, "Gemini 빈 응답 반환")
     except Exception as e:
-        return build_rule_based_summary(case_input, matched_cases, f"API 호출 오류: {e}")
+        return build_rule_based_summary(user_message, matched_cases, f"API 호출 오류: {e}")
+
+
+def render_case_cards(cases: list[dict], turn_id: int) -> None:
+    st.markdown("**관련 판례 (판시사항 요약 — 펼치면 원문·요지·전문 열람)**")
+    for idx, c in enumerate(cases):
+        with st.container(border=True):
+            st.markdown(f"**{c.get('court', '')} {c.get('case_no', '')}** — {c.get('title', '')}")
+            st.caption(
+                f"선고일: {c.get('date', '-')} | "
+                f"참조조문: {c.get('statute') or '-'} | "
+                f"적합도: {c.get('score', 0)}"
+            )
+            holding_summary = c.get("holding_digest") or summarize_holding(c, max_len=230)
+            st.write(f"**판시사항 요지:** {holding_summary}")
+
+            with st.expander("📄 판시사항 원문 · 판결요지 · 판례 전문 보기"):
+                if c.get("holding"):
+                    st.markdown("**[판시사항 원문]**")
+                    st.write(c["holding"])
+                if c.get("summary"):
+                    st.markdown("**[판결요지]**")
+                    st.write(c["summary"])
+                if c.get("full_text"):
+                    st.markdown("**[판례 본문 (주문·이유)]**")
+                    st.text_area(
+                        label="판례 본문",
+                        value=c["full_text"],
+                        height=300,
+                        label_visibility="collapsed",
+                        key=f"full_{turn_id}_{idx}_{c.get('seq_no') or c.get('case_no')}",
+                    )
+                if c.get("detail_link"):
+                    full_url = (
+                        c["detail_link"]
+                        if c["detail_link"].startswith("http")
+                        else f"https://www.law.go.kr{c['detail_link']}"
+                    )
+                    st.markdown(f"[🔗 국가법령정보센터 원문 페이지에서 보기]({full_url})")
 
 
 st.set_page_config(
-    page_title="사건 기반 판례 검색기 · kimjeongki",
-    layout="wide",
+    page_title="대화형 판례 어시스턴트 · kimjeongki",
+    layout="centered",
 )
 
-if ACCESS_CODE:
-    if "authenticated" not in st.session_state:
-        st.session_state["authenticated"] = False
+user_registry = parse_user_registry()
+has_code_gate = bool(user_registry or ACCESS_CODE)
 
-    if not st.session_state["authenticated"]:
-        st.title("사건 기반 판례 검색기 · 접근 확인")
-        entered = st.text_input("초대받은 접속 코드를 입력하세요", type="password")
-        if st.button("입장하기", type="primary"):
-            if entered.strip() == ACCESS_CODE:
+if "authenticated" not in st.session_state:
+    st.session_state["authenticated"] = not has_code_gate
+if "active_user" not in st.session_state:
+    st.session_state["active_user"] = "공용 접속자" if ACCESS_CODE and not user_registry else "기본 사용자"
+
+if has_code_gate and not st.session_state["authenticated"]:
+    st.title("대화형 판례 어시스턴트 · 접근 확인")
+    entered = st.text_input("초대받은 접속 코드를 입력하세요", type="password")
+    if st.button("입장하기", type="primary"):
+        code_val = entered.strip()
+        if user_registry:
+            matched_entry = user_registry.get(code_val)
+            if not matched_entry:
+                st.error("등록되지 않은 접속 코드입니다.")
+                record_usage_event("login_fail", code_val or "빈코드", "미등록 코드")
+            elif matched_entry.get("blocked"):
+                st.error("사용이 제한(차단)된 접속 코드입니다. 관리자에게 문의해 주세요.")
+                record_usage_event("login_blocked", matched_entry.get("user", code_val), "차단된 사용자")
+            else:
                 st.session_state["authenticated"] = True
+                st.session_state["active_user"] = matched_entry.get("user", code_val)
+                record_usage_event("login_ok", st.session_state["active_user"], "정상 접속")
+                st.rerun()
+        else:
+            if code_val == ACCESS_CODE:
+                st.session_state["authenticated"] = True
+                st.session_state["active_user"] = "초대 사용자"
+                record_usage_event("login_ok", "초대 사용자", "공용 코드 접속")
                 st.rerun()
             else:
                 st.error("접속 코드가 일치하지 않습니다.")
-        st.stop()
+                record_usage_event("login_fail", "공용코드오류", "코드 불일치")
+    st.stop()
 
-st.title("사건 내용 기반 판례 검색기")
-st.caption("일상어로 풀어쓴 사례에서 핵심 법적 쟁점을 뽑아 판시사항 중심으로 선별하고, 필요한 판례만 펼쳐 전문을 확인합니다.")
+
+def make_welcome_message() -> dict:
+    return {
+        "role": "assistant",
+        "content": (
+            "어떤 사안이나 법적 쟁점이 궁금하신지 편하게 말씀해 주세요. "
+            "예를 들어 사실관계나 상대방 변소 내용을 일상어로 풀어 적어 주시면, "
+            "관련 판례의 **판시사항**을 중심으로 핵심 기준과 살펴볼 포인트를 정리해 드릴게요."
+        ),
+        "issues": [],
+        "queries": [],
+        "cases": [],
+    }
+
+
+if "messages" not in st.session_state:
+    st.session_state["messages"] = [make_welcome_message()]
 
 with st.sidebar:
-    st.header("검색 옵션 설정")
-    custom_query = st.text_input(
-        "검색어 직접 지정 (비우면 쟁점 기반 다중 검색어 자동 생성)",
-        value="",
-        placeholder="예) 영업비밀 부정한 목적 / 손해배상 인과관계",
-    )
-    criminal_only = st.checkbox("형사 사건(도·노·고단 등) 우선 필터링", value=False)
-    fetch_count = st.slider("검색어당 1차 조회 건수", min_value=5, max_value=15, value=8)
-    top_k = st.slider("최종 표시 판례 수", min_value=1, max_value=5, value=3)
-    use_fallback = st.checkbox("API 결과 없을 시 샘플 판례 표시", value=False)
+    st.caption(f"**접속 중:** {st.session_state['active_user']}")
+    if st.button("새 대화 시작", use_container_width=True):
+        st.session_state["messages"] = [make_welcome_message()]
+        record_usage_event("new_chat", st.session_state["active_user"], "대화 초기화")
+        st.rerun()
+
+    logs = st.session_state.get("usage_logs", [])
+    search_count = sum(1 for x in logs if x.get("event") == "search")
+    st.caption(f"현재 세션 검색 횟수: **{search_count}회**")
+
+    if logs:
+        with st.expander("접속·검색 기록 보기"):
+            for item in reversed(logs[-15:]):
+                st.text(f"[{item['time']}] {item['user']} · {item['event']} · {item['detail']}")
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v1.8 · 일상어 쟁점 추출 및 판시사항 요약")
+    st.caption("**Built by kimjeongki**\nCase-RAG v2.0 · 대화형 쟁점 분석 및 판시사항 요약")
 
-raw_input = st.text_area(
-    "일상적인 사건 내용(어떤 일이 있었는지, 상대방/피의자 변명, 궁금한 쟁점 등)을 편하게 입력하세요",
-    height=165,
-    placeholder="예) 퇴사하기 직전에 회사 도면을 개인 메일로 보내놨는데, 나중에 쓰려고 뒀던 거지 경쟁사에 넘길 생각은 전혀 없었다고 잡아떼는 상황에서 고의나 부정한 목적을 어떻게 판단하는지...",
-)
+top_col1, top_col2 = st.columns([5, 1])
+with top_col1:
+    st.title("대화형 판례 어시스턴트")
+    st.caption("복잡한 옵션 없이 대화창에 사례나 질문을 편하게 쓰면 쟁점·판시사항을 찾아 답변합니다.")
+with top_col2:
+    st.write("")
+    if st.button("새 대화", key="top_new_chat"):
+        st.session_state["messages"] = [make_welcome_message()]
+        record_usage_event("new_chat", st.session_state["active_user"], "상단 새 대화")
+        st.rerun()
 
-enable_mask = st.checkbox("외부 전송 전 주민번호·연락처·계좌번호 패턴 자동 마스킹", value=True)
+for turn_idx, msg in enumerate(st.session_state["messages"]):
+    with st.chat_message(msg["role"]):
+        if msg["role"] == "assistant" and msg.get("issues"):
+            badges = "  ".join(f"`# {iss}`" for iss in msg["issues"])
+            st.markdown(f"**핵심 쟁점:** {badges}")
+        st.markdown(msg["content"])
+        if msg["role"] == "assistant" and msg.get("cases"):
+            render_case_cards(msg["cases"], turn_idx)
+            if msg.get("queries"):
+                st.caption(f"적용 본문 검색어: {' / '.join(msg['queries'])}")
 
-if "search_result" not in st.session_state:
-    st.session_state["search_result"] = None
+user_prompt = st.chat_input("사례나 질문을 입력하세요 (예: 퇴사 직전 도면 메일 전송 후 업무용이었다고 부인하는 경우...)")
 
-if st.button("관련 판례 검색", type="primary"):
-    if not raw_input.strip():
-        st.warning("사건 내용을 먼저 입력해 주세요.")
-    elif not LAW_OC:
-        st.error("서버에 법제처 인증키(LAW_OC)가 설정되지 않았습니다. Streamlit Secrets를 확인해 주세요.")
-    else:
-        processed_input = mask_sensitive_text(raw_input) if enable_mask else raw_input
+if user_prompt:
+    masked_prompt = mask_sensitive_text(user_prompt)
+    st.session_state["messages"].append({
+        "role": "user",
+        "content": masked_prompt,
+        "issues": [],
+        "queries": [],
+        "cases": [],
+    })
 
-        with st.spinner("일상어 쟁점 분석, 법제처 판례 검색 및 판시사항 정리 중..."):
-            if custom_query.strip():
-                issues = []
-                queries = [custom_query.strip()]
-            else:
-                issues, queries = analyze_case_issues_and_queries(processed_input)
+    with st.chat_message("user"):
+        st.markdown(masked_prompt)
 
-            dedup_map = {}
-            last_err = ""
+    with st.chat_message("assistant"):
+        if not LAW_OC:
+            err_text = "서버에 법제처 인증키(LAW_OC)가 설정되지 않았습니다. Streamlit Secrets를 확인해 주세요."
+            st.error(err_text)
+            st.session_state["messages"].append({
+                "role": "assistant",
+                "content": err_text,
+                "issues": [],
+                "queries": [],
+                "cases": [],
+            })
+        else:
+            with st.spinner("쟁점 파악 및 판례 판시사항 검토 중..."):
+                plan = plan_search_from_chat(masked_prompt, st.session_state["messages"])
+                issues = plan.get("issues", [])
+                queries = plan.get("queries", [])
+                top_k = plan.get("top_k", 3)
+                criminal_focus = plan.get("criminal_focus", False)
 
-            for q in queries:
-                raw_list, err_msg = search_law_prec_list(LAW_OC, q, display=fetch_count)
-                if err_msg:
-                    last_err = err_msg
-                for item in raw_list:
-                    key = item.get("seq_no") or item.get("case_no")
-                    if key and key not in dedup_map:
-                        dedup_map[key] = item
-
-            candidates_raw = list(dedup_map.values())
-
-            if criminal_only and candidates_raw:
-                crim_list = [c for c in candidates_raw if is_criminal_case(c.get("case_no", ""))]
-                if len(crim_list) >= 2:
-                    candidates_raw = crim_list
-
-            enriched_cases = []
-            for item in candidates_raw[:16]:
-                detail = fetch_law_prec_detail(LAW_OC, item["seq_no"])
-                enriched_cases.append({
-                    **item,
-                    "statute": detail.get("statute", ""),
-                    "holding": detail.get("holding", ""),
-                    "summary": detail.get("summary", ""),
-                    "full_text": detail.get("full_text", ""),
-                })
-
-        used_fallback = False
-        if not enriched_cases and use_fallback:
-            enriched_cases = FALLBACK_CASES
-            used_fallback = True
-
-        matched = rerank_with_gemini_or_tfidf(
-            processed_input, enriched_cases, top_k=top_k, issues=issues
-        )
-        analysis = (
-            analyze_with_gemini(processed_input, matched, issues=issues)
-            if matched
-            else ""
-        )
-
-        st.session_state["search_result"] = {
-            "masked_text": processed_input if (enable_mask and processed_input != raw_input) else "",
-            "issues": issues,
-            "queries": queries,
-            "last_err": last_err if not enriched_cases else "",
-            "used_fallback": used_fallback,
-            "matched": matched,
-            "analysis": analysis,
-        }
-
-result = st.session_state.get("search_result")
-
-if result:
-    if result["masked_text"]:
-        with st.expander("마스킹 적용된 입력 텍스트 확인"):
-            st.write(result["masked_text"])
-
-    if result.get("issues"):
-        issue_badges = "  ".join(f"`# {iss}`" for iss in result["issues"])
-        st.markdown(f"**추출된 핵심 쟁점:** {issue_badges}")
-
-    st.info(f"**적용된 다중 본문 검색어:** `{'` / `'.join(result['queries'])}`")
-
-    if result["last_err"]:
-        st.error(result["last_err"])
-
-    if result["used_fallback"]:
-        st.caption("법제처 검색 결과가 없어 기본 샘플 판례를 표시합니다.")
-
-    st.subheader("쟁점·판례 비교 요약")
-    if result["matched"]:
-        st.markdown(result["analysis"])
-    else:
-        st.warning("입력하신 사안의 쟁점과 부합하는 판례를 찾지 못했습니다. 사이드바에 핵심 죄명/조문 키워드를 직접 입력해 보세요.")
-
-    st.divider()
-    st.subheader("선별된 유사 판례 (판시사항 요지)")
-    if result["matched"]:
-        for c in result["matched"]:
-            with st.container(border=True):
-                st.markdown(f"#### {c.get('court', '')} {c.get('case_no', '')} — {c.get('title', '')}")
-                st.caption(
-                    f"선고일: {c.get('date', '-')} | "
-                    f"참조조문: {c.get('statute') or '-'} | "
-                    f"쟁점 적합도: {c.get('score', 0)}"
+                record_usage_event(
+                    "search",
+                    st.session_state["active_user"],
+                    f"쟁점={', '.join(issues[:2]) or '일반'} | 검색어={', '.join(queries[:3])}",
                 )
 
-                holding_summary = c.get("holding_digest") or summarize_holding(c, max_len=230)
-                st.write(f"**판시사항 요지:** {holding_summary}")
+                matched_cases = []
+                if plan.get("need_search", True) and queries:
+                    dedup_map = {}
+                    for q in queries:
+                        raw_list, _ = search_law_prec_list(LAW_OC, q, display=8)
+                        for item in raw_list:
+                            key = item.get("seq_no") or item.get("case_no")
+                            if key and key not in dedup_map:
+                                dedup_map[key] = item
 
-                with st.expander("📄 판시사항 원문 · 판결요지 · 판례 전문 펼쳐보기"):
-                    if c.get("holding"):
-                        st.markdown("**[판시사항 원문]**")
-                        st.write(c["holding"])
-                    if c.get("summary"):
-                        st.markdown("**[판결요지]**")
-                        st.write(c["summary"])
-                    if c.get("full_text"):
-                        st.markdown("**[판례 본문 (주문·이유)]**")
-                        st.text_area(
-                            label="판례 본문",
-                            value=c["full_text"],
-                            height=320,
-                            label_visibility="collapsed",
-                            key=f"full_{c.get('seq_no') or c.get('case_no')}",
-                        )
-                    if c.get("detail_link"):
-                        full_url = (
-                            c["detail_link"]
-                            if c["detail_link"].startswith("http")
-                            else f"https://www.law.go.kr{c['detail_link']}"
-                        )
-                        st.markdown(f"[🔗 국가법령정보센터 원문 페이지에서 보기]({full_url})")
+                    candidates_raw = list(dedup_map.values())
+                    if criminal_focus and candidates_raw:
+                        crim_list = [c for c in candidates_raw if is_criminal_case(c.get("case_no", ""))]
+                        if len(crim_list) >= 2:
+                            candidates_raw = crim_list
 
-st.divider()
-st.caption("© 2026 kimjeongki · 사건 내용 기반 판례 검색기 | 공유 링크 사용 시 실제 사건 기록·개인정보 입력은 피해 주세요.")
+                    enriched_cases = []
+                    for item in candidates_raw[:16]:
+                        detail = fetch_law_prec_detail(LAW_OC, item["seq_no"])
+                        enriched_cases.append({
+                            **item,
+                            "statute": detail.get("statute", ""),
+                            "holding": detail.get("holding", ""),
+                            "summary": detail.get("summary", ""),
+                            "full_text": detail.get("full_text", ""),
+                        })
+
+                    matched_cases = rerank_with_gemini_or_tfidf(
+                        masked_prompt, enriched_cases, top_k=top_k, issues=issues
+                    )
+
+                reply_text = analyze_conversational_response(
+                    masked_prompt,
+                    matched_cases,
+                    issues=issues,
+                    chat_history=st.session_state["messages"],
+                )
+
+            if issues:
+                badges = "  ".join(f"`# {iss}`" for iss in issues)
+                st.markdown(f"**핵심 쟁점:** {badges}")
+
+            st.markdown(reply_text)
+
+            if matched_cases:
+                render_case_cards(matched_cases, len(st.session_state["messages"]))
+                if queries:
+                    st.caption(f"적용 본문 검색어: {' / '.join(queries)}")
+
+            st.session_state["messages"].append({
+                "role": "assistant",
+                "content": reply_text,
+                "issues": issues,
+                "queries": queries if matched_cases else [],
+                "cases": matched_cases,
+            })
