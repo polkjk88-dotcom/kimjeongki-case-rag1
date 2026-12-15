@@ -10,6 +10,7 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 try:
     from google import genai
+    from google.genai import types
     HAS_GENAI = True
 except ImportError:
     HAS_GENAI = False
@@ -35,8 +36,6 @@ ACCESS_CODES_JSON = get_secret("APP_ACCESS_CODES_JSON")
 USAGE_LOG_WEBHOOK_URL = get_secret("USAGE_LOG_WEBHOOK_URL")
 NAVER_CLIENT_ID = get_secret("NAVER_CLIENT_ID")
 NAVER_CLIENT_SECRET = get_secret("NAVER_CLIENT_SECRET")
-GOOGLE_CSE_API_KEY = get_secret("GOOGLE_CSE_API_KEY")
-GOOGLE_CSE_CX = get_secret("GOOGLE_CSE_CX")
 
 FALLBACK_CASES = [
     {
@@ -342,58 +341,75 @@ def search_naver_blog_cases(query: str, display: int = 5) -> list[dict]:
         return []
 
 
-def search_google_cse_cases(query: str, num: int = 5) -> list[dict]:
-    """Google Custom Search API(Programmable Search Engine)로 웹/블로그/법률 칼럼 판례 해설을 조회합니다."""
-    if not (GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX):
+def search_gemini_google_grounding(queries: list[str], issues: list[str]) -> list[dict]:
+    """별도 CSE 키 없이 기존 GEMINI_API_KEY의 Google Search Grounding으로 웹·블로그 판례 해설과 출처 URL을 탐색합니다."""
+    if not (GEMINI_API_KEY and HAS_GENAI and queries):
         return []
 
-    url = "https://www.googleapis.com/customsearch/v1"
-    params = {
-        "key": GOOGLE_CSE_API_KEY,
-        "cx": GOOGLE_CSE_CX,
-        "q": f"{query} 판례",
-        "num": min(max(1, num), 10),
-        "lr": "lang_ko",
-    }
     try:
-        resp = requests.get(url, params=params, timeout=10)
-        resp.raise_for_status()
-        raw_items = resp.json().get("items", [])
+        client = genai.Client(api_key=GEMINI_API_KEY)
+        topic_hint = ", ".join(issues[:2]) if issues else ", ".join(queries[:2])
+        prompt = (
+            "대한민국 법원 판례와 블로그·법률 칼럼 해설을 구글 검색으로 찾아 정리해 주세요.\n"
+            f"검색 키워드: {', '.join(queries[:2])}\n"
+            f"핵심 쟁점: {topic_hint}\n\n"
+            "실제 검색된 대한민국 판례의 사건번호(예: 2022도12345, 2021다56789)와 "
+            "핵심 쟁점·판단 기준을 3줄 이내로 간결하게 요약해 주세요."
+        )
+        res = client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                tools=[{"google_search": {}}],
+            ),
+        )
 
-        scored_items = []
+        summary_text = re.sub(r"\s+", " ", (res.text or "")).strip()
+        found_case_nos = re.findall(r"\b\d{2,4}[가-힣]{1,3}\d{2,7}\b", summary_text)
+
+        results = []
         seen_links = set()
-        for it in raw_items:
-            link = (it.get("link") or "").strip()
-            if not link or link in seen_links:
-                continue
-            seen_links.add(link)
 
-            title = re.sub(r"\s+", " ", (it.get("title") or "")).strip()
-            desc = re.sub(r"\s+", " ", (it.get("snippet") or "")).strip()
-            display_link = (it.get("displayLink") or "").strip()
+        candidates = getattr(res, "candidates", None) or []
+        if candidates:
+            g_meta = getattr(candidates[0], "grounding_metadata", None)
+            chunks = getattr(g_meta, "grounding_chunks", None) or []
+            for idx, ch in enumerate(chunks):
+                web = getattr(ch, "web", None)
+                if not web:
+                    continue
+                uri = (getattr(web, "uri", "") or "").strip()
+                title = (getattr(web, "title", "") or "").strip()
+                if not uri or uri in seen_links:
+                    continue
+                seen_links.add(uri)
 
-            combined = f"{title} {desc}"
-            case_match = re.search(r"\b\d{2,4}[가-힣]{1,3}\d{2,7}\b", combined)
-            extracted_no = case_match.group(0) if case_match else ""
-
-            ad_hits = sum(1 for w in AD_PENALTY_WORDS if w in combined)
-            quality_score = (2 if extracted_no else 0) - (ad_hits * 2)
-
-            scored_items.append((
-                quality_score,
-                {
-                    "source": "구글 웹/블로그",
-                    "title": title,
-                    "description": desc,
-                    "link": link,
-                    "blogger": display_link,
+                ext_no = found_case_nos[idx] if idx < len(found_case_nos) else (found_case_nos[0] if found_case_nos else "")
+                results.append({
+                    "source": "구글 웹 검색",
+                    "title": title or "구글 검색 판례·해설 출처",
+                    "description": summary_text[:180] if idx == 0 else f"관련 웹·블로그 출처 ({title})",
+                    "link": uri,
+                    "blogger": "Google Grounding",
                     "postdate": "",
-                    "extracted_case_no": extracted_no,
-                },
-            ))
+                    "extracted_case_no": ext_no,
+                })
+                if len(results) >= 3:
+                    break
 
-        scored_items.sort(key=lambda x: x[0], reverse=True)
-        return [item for _, item in scored_items[:3]]
+        if not results and summary_text:
+            ext_no = found_case_nos[0] if found_case_nos else ""
+            results.append({
+                "source": "구글 웹 검색 요약",
+                "title": f"구글 검색 기반 판례 단서 ({topic_hint})",
+                "description": summary_text[:220],
+                "link": "",
+                "blogger": "Google Grounding",
+                "postdate": "",
+                "extracted_case_no": ext_no,
+            })
+
+        return results
     except Exception:
         return []
 
@@ -658,10 +674,13 @@ def render_blog_notes(blog_notes: list[dict]) -> None:
     if not blog_notes:
         return
     with st.expander("📝 참고용 웹·블로그 판례 해설 글 보기 (보조 자료)"):
-        st.caption("공식 판결문이 아닌 블로그·법률 칼럼 해설 글이므로 원문 판례와 함께 참고해 주세요.")
+        st.caption("공식 판결문이 아닌 블로그·웹 해설 자료이므로 원문 판례와 함께 참고해 주세요.")
         for b in blog_notes:
             src_tag = f"[{b.get('source')}] " if b.get("source") else ""
-            st.markdown(f"- **{src_tag}[{b.get('title', '제목 없음')}]({b.get('link', '')})**")
+            if b.get("link"):
+                st.markdown(f"- **{src_tag}[{b.get('title', '제목 없음')}]({b.get('link')})**")
+            else:
+                st.markdown(f"- **{src_tag}{b.get('title', '요약')}**")
             meta_bits = [
                 x
                 for x in [
@@ -746,12 +765,12 @@ with st.sidebar:
         st.rerun()
 
     st.caption(
-        "네이버 블로그 보조 검색: "
-        + ("**활성**" if (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET) else "**키 미설정**")
+        "구글 웹 검색 연동(Gemini): "
+        + ("**활성**" if (GEMINI_API_KEY and HAS_GENAI) else "**키 미설정**")
     )
     st.caption(
-        "구글 맞춤 검색(CSE): "
-        + ("**활성**" if (GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX) else "**키 미설정**")
+        "네이버 블로그 보조 검색: "
+        + ("**활성**" if (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET) else "**선택(키 미설정)**")
     )
 
     logs = st.session_state.get("usage_logs", [])
@@ -764,7 +783,7 @@ with st.sidebar:
                 st.text(f"[{item['time']}] {item['user']} · {item['event']} · {item['detail']}")
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v2.2 · 대화형 쟁점 분석·판시사항·네이버/구글 보조")
+    st.caption("**Built by kimjeongki**\nCase-RAG v2.3 · 대화형 쟁점 분석·판시사항·구글/네이버 보조")
 
 top_col1, top_col2 = st.columns([5, 1])
 with top_col1:
@@ -853,13 +872,11 @@ if user_prompt:
                                     web_seen.add(b_link)
                                     blog_notes.append(b_item)
 
-                    if GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX:
-                        for gq in queries[:2]:
-                            for g_item in search_google_cse_cases(gq, num=5):
-                                g_link = g_item.get("link")
-                                if g_link and g_link not in web_seen:
-                                    web_seen.add(g_link)
-                                    blog_notes.append(g_item)
+                    for g_item in search_gemini_google_grounding(queries, issues):
+                        g_link = g_item.get("link") or g_item.get("title")
+                        if g_link and g_link not in web_seen:
+                            web_seen.add(g_link)
+                            blog_notes.append(g_item)
 
                     blog_notes = blog_notes[:5]
 
