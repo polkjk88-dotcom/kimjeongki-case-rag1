@@ -185,12 +185,15 @@ def plan_search_from_chat(user_message: str, chat_history: list[dict]) -> dict:
                 '  "issues": ["핵심 쟁점 1", "핵심 쟁점 2"],\n'
                 '  "queries": ["검색어1 검색어2", "검색어3 검색어4", "검색어5 검색어6", "검색어7 검색어8"]\n'
                 "}\n\n"
-                "규칙:\n"
+                "작성 규칙:\n"
                 "1. 새 사건·법적 쟁점·판례 요청이 있거나 조건을 바꿔 다시 찾는 대화면 need_search를 true로 두세요.\n"
                 "   단순히 직전 답변에 대한 후속 질문·설명 요청이면 need_search를 false로 둘 수 있습니다.\n"
                 "2. 사용자가 명시적으로 형사사건 위주로 원하거나 형사 범죄 사안이 뚜렷하면 criminal_focus를 true로, "
                 "민사·계약·손해배상·행정·일반 분쟁이 섞이거나 불명확하면 false로 두세요.\n"
-                "3. queries는 판결문 판시사항·요지·본문에 자주 쓰이는 법률 용어 2~3단어로 작성하세요.\n\n"
+                "3. 피의자·상대방이 '몰랐다', '고의가 없었다', '목적이 없었다'고 부인하는 사안이라면, "
+                "단순 저장매체·기기 명칭(예: USB, 휴대폰)만 넣지 말고 '간접사실 정황사실 증명', "
+                "'미필적 고의 판단 기준', '고의 부인 입증', '부정한 목적 추단' 같은 판례 법리 용어를 우선 포함하세요.\n"
+                "4. queries는 판결문 판시사항·요지·본문에 자주 쓰이는 법률 용어 2~3단어로 4개 작성하세요.\n\n"
                 f"[직전 대화 요약]\n{recent_context}\n"
                 f"[사용자 새 입력]\n{user_message}"
             )
@@ -223,16 +226,16 @@ def plan_search_from_chat(user_message: str, chat_history: list[dict]) -> dict:
 
     kws = extract_keywords(user_message, limit=3)
     fallback_queries = (
-        [f"{kws[0]} {kws[1]}", kws[0]]
+        [f"{kws[0]} {kws[1]}", "간접사실 정황사실 증명", "미필적 고의 판단"]
         if len(kws) >= 2
-        else (kws[:1] or ["판단 기준"])
+        else ["간접사실 정황사실 증명", "미필적 고의 판단"]
     )
     return {
         "need_search": True,
         "criminal_focus": False,
         "top_k": 3,
         "issues": [],
-        "queries": fallback_queries,
+        "queries": fallback_queries[:4],
     }
 
 
@@ -496,7 +499,8 @@ def rerank_with_gemini_or_tfidf(
                 "당신은 일상어 사안과 판결문 판시사항의 법적 쟁점 일치도를 평가하는 판례 정밀 선별기입니다.\n"
                 "단순 키워드 겹침이 아니라, 입력 사례의 사실관계·항변·법적 쟁점이 해당 판례의 "
                 "판시사항과 얼마나 맞닿아 있는지 0~100점으로 평가하고, 판시사항 핵심을 1~2문장으로 요약하세요.\n"
-                "- 핵심 쟁점이 다른 판례는 25점 이하를 부여하세요.\n"
+                "- 핵심 쟁점이 다른 판례나, 사용자가 묻지 않은 단순 압수수색 절차·증거능력 판례는 20점 이하를 부여하세요.\n"
+                "- 고의·목적·위법성 인식의 증명 방법(간접사실·정황사실, 미필적 고의 등)을 다룬 판례에는 높은 점수를 주세요.\n"
                 "- 반드시 JSON 배열 형식으로만 출력하세요. "
                 '예: [{"idx": 0, "score": 92, "holding_digest": "판시사항 핵심 요약..."}]\n\n'
                 f"{issue_block}[입력 사례]\n{case_input}\n\n"
@@ -616,7 +620,7 @@ def analyze_conversational_response(
             f"{blog_block}\n\n"
             f"[사용자 현재 질문/사례]\n{user_message}\n\n"
             "답변 구성 가이드:\n"
-            "- 먼저 이 사안에서 어떤 쟁점이 핵심인지 자연스럽게 짚어 주세요.\n"
+            "- 먼저 이 사안에서 어떤 쟁점이 핵심이고, 상대방의 '몰랐다·고의 없다' 주장을 어떻게 다룰지 자연스럽게 짚어 주세요.\n"
             "- 선별된 판례의 판시사항을 바탕으로 판단 기준과 우리 사안 적용 시 주의점(반대·구별 포인트 포함)을 설명하세요.\n"
             "- 마지막에 이어서 물어볼 만한 후속 질문이나 확인 포인트를 한두 줄로 자연스럽게 제안해 주세요."
         )
@@ -783,7 +787,7 @@ with st.sidebar:
                 st.text(f"[{item['time']}] {item['user']} · {item['event']} · {item['detail']}")
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v2.3 · 대화형 쟁점 분석·판시사항·구글/네이버 보조")
+    st.caption("**Built by kimjeongki**\nCase-RAG v2.4 · 대화형 쟁점 분석·판시사항·구글/네이버 보조")
 
 top_col1, top_col2 = st.columns([5, 1])
 with top_col1:
@@ -880,7 +884,6 @@ if user_prompt:
 
                     blog_notes = blog_notes[:5]
 
-                    # 네이버·구글 검색 결과에서 뽑힌 사건번호가 있으면 법제처 공식 판례 역조회
                     for b_item in blog_notes:
                         ext_no = b_item.get("extracted_case_no")
                         if ext_no:
