@@ -57,13 +57,17 @@ STOPWORDS = {
 }
 
 LEGAL_TERM_HINTS = {
-    "영업비밀": "영업비밀 부정한 목적",
-    "부정경쟁방지법": "영업비밀 누설 목적",
-    "기술유출": "영업비밀 부정취득",
-    "횡령": "업무상횡령 불법영득의사",
-    "배임": "업무상배임 임무위배",
-    "사기": "사기 편취 범의",
-    "보이스피싱": "사기 미필적 고의",
+    "영업비밀": "영업비밀",
+    "부정경쟁방지법": "영업비밀",
+    "기술유출": "영업비밀",
+    "횡령": "업무상횡령",
+    "배임": "업무상배임",
+    "사기": "사기",
+    "보이스피싱": "사기",
+}
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
 
 
@@ -91,12 +95,11 @@ def extract_search_query(case_input: str) -> str:
             client = genai.Client(api_key=GEMINI_API_KEY)
             prompt = (
                 "당신은 대한민국 법제처 국가법령정보센터 판례 검색 전문가입니다.\n"
-                "아래 사건 개요를 읽고, 대법원 판례의 판시사항·판결요지에 실제로 등장하는 "
-                "핵심 법률·조문·구성요건 용어 2~3단어만 공백으로 구분해 출력하세요.\n"
+                "아래 사건 개요를 읽고, 법제처 API 검색에서 판례 목록이 잘 조회되도록 "
+                "가장 핵심적인 법률 용어 1~2단어만 공백으로 구분해 출력하세요.\n"
                 "규칙:\n"
-                "1. 일상어나 수사 실무 표현을 판결문 법률 용어로 변환할 것 "
-                "(예: 유출 고의성 부인 → 영업비밀 부정한 목적, 돈 떼먹을 고의 → 사기 편취 범의, "
-                "회사 돈 유용 → 업무상횡령 불법영득의사, 알면서 계좌 제공 → 사기 미필적 고의).\n"
+                "1. 너무 긴 구절 대신 판례 제목·판시사항에 반드시 들어가는 핵심 키워드 위주로 뽑을 것 "
+                "(예: 영업비밀 부정한목적, 업무상횡령 불법영득의사, 사기 편취).\n"
                 "2. 조사, 문장부호, 따옴표, 설명, 줄바꿈 없이 검색어 단어만 출력할 것.\n\n"
                 f"사건 개요:\n{case_input}"
             )
@@ -107,7 +110,7 @@ def extract_search_query(case_input: str) -> str:
             kw = re.sub(r"[\"'.,!?·\n\r]+", " ", (res.text or "")).strip()
             kw = re.sub(r"\s+", " ", kw)
             if kw:
-                return kw[:60]
+                return kw[:40]
         except Exception:
             pass
 
@@ -115,12 +118,12 @@ def extract_search_query(case_input: str) -> str:
         if trigger in case_input:
             return mapped_query
 
-    keywords = extract_keywords(case_input, limit=2)
-    return " ".join(keywords) if keywords else "영업비밀 부정한 목적"
+    keywords = extract_keywords(case_input, limit=1)
+    return keywords[0] if keywords else "영업비밀"
 
 
 def search_law_prec_list(oc: str, query: str, display: int = 8) -> tuple[list[dict], str]:
-    url = "http://www.law.go.kr/DRF/lawSearch.do"
+    url = "https://www.law.go.kr/DRF/lawSearch.do"
     params = {
         "OC": oc.strip(),
         "target": "prec",
@@ -129,13 +132,18 @@ def search_law_prec_list(oc: str, query: str, display: int = 8) -> tuple[list[di
         "display": display,
     }
     try:
-        resp = requests.get(url, params=params, timeout=10)
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=12)
         resp.raise_for_status()
-        root = ET.fromstring(resp.text)
+        text = resp.text.strip()
 
-        err_msg = root.findtext("msg") or root.findtext("message")
+        if not text.startswith("<"):
+            return [], f"법제처 응답이 XML이 아닙니다 (상태코드 {resp.status_code}): {text[:150]}"
+
+        root = ET.fromstring(text)
+
+        err_msg = root.findtext("msg") or root.findtext("message") or root.findtext("errMsg")
         if err_msg and not root.findall(".//prec"):
-            return [], f"법제처 API 안내: {err_msg}"
+            return [], f"법제처 API 메시지: {err_msg}"
 
         items = []
         for prec in root.findall(".//prec"):
@@ -157,13 +165,13 @@ def search_law_prec_list(oc: str, query: str, display: int = 8) -> tuple[list[di
                 })
         return items, ""
     except Exception as e:
-        return [], f"목록 조회 중 오류: {e}"
+        return [], f"법제처 API 연결 오류: {e}"
 
 
 def fetch_law_prec_detail(oc: str, seq_no: str) -> dict:
     if not seq_no:
         return {}
-    url = "http://www.law.go.kr/DRF/lawService.do"
+    url = "https://www.law.go.kr/DRF/lawService.do"
     params = {
         "OC": oc.strip(),
         "target": "prec",
@@ -171,7 +179,7 @@ def fetch_law_prec_detail(oc: str, seq_no: str) -> dict:
         "ID": seq_no,
     }
     try:
-        resp = requests.get(url, params=params, timeout=10)
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=12)
         resp.raise_for_status()
         root = ET.fromstring(resp.text)
 
@@ -293,14 +301,14 @@ with st.sidebar:
     custom_query = st.text_input(
         "검색어 직접 지정 (비우면 판례 법률 용어로 자동 변환)",
         value="",
-        placeholder="예) 영업비밀 부정한 목적, 업무상횡령 불법영득의사",
+        placeholder="예) 영업비밀, 업무상횡령, 사기",
     )
-    fetch_count = st.slider("1차 목록 조회 건수", min_value=3, max_value=15, value=8)
+    fetch_count = st.slider("1차 목록 조회 건수", min_value=3, max_value=15, value=10)
     top_k = st.slider("최종 표시 판례 수", min_value=1, max_value=5, value=3)
     use_fallback = st.checkbox("API 결과 없을 시 샘플 판례 표시", value=True)
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v1.1 · Law.go.kr 연동")
+    st.caption("**Built by kimjeongki**\nCase-RAG v1.2 · Law.go.kr 연동")
 
 raw_input = st.text_area(
     "사건 개요(사실관계, 혐의·쟁점, 피의자 변소 취지 등)를 입력하세요",
@@ -314,7 +322,7 @@ if st.button("관련 판례 검색", type="primary"):
     if not raw_input.strip():
         st.warning("사건 내용을 먼저 입력해 주세요.")
     elif not LAW_OC:
-        st.error("서버에 법제처 인증키(LAW_OC)가 설정되지 않았습니다. 관리자에게 문의하세요.")
+        st.error("서버에 법제처 인증키(LAW_OC)가 설정되지 않았습니다. Streamlit Secrets를 확인해 주세요.")
     else:
         processed_input = mask_sensitive_text(raw_input) if enable_mask else raw_input
 
@@ -327,10 +335,16 @@ if st.button("관련 판례 검색", type="primary"):
             if custom_query.strip()
             else extract_search_query(processed_input)
         )
-        st.info(f"**적용된 판례 검색어:** `{search_kw}`")
+        st.info(f"**1차 적용된 판례 검색어:** `{search_kw}`")
 
         with st.spinner("법제처 판례 목록 및 본문을 불러오는 중..."):
             raw_list, err_msg = search_law_prec_list(LAW_OC, search_kw, display=fetch_count)
+
+            # 복수 단어 검색 결과가 0건이면 첫 번째 핵심 단어로 자동 재검색
+            if not raw_list and not err_msg and " " in search_kw:
+                broad_kw = search_kw.split()[0]
+                st.caption(f"복합 검색어 결과가 없어 핵심 단어 `{broad_kw}`로 범위를 넓혀 재검색합니다.")
+                raw_list, err_msg = search_law_prec_list(LAW_OC, broad_kw, display=fetch_count)
 
             enriched_cases = []
             for item in raw_list:
@@ -343,11 +357,12 @@ if st.button("관련 판례 검색", type="primary"):
                 })
 
         if err_msg:
-            st.warning(err_msg)
+            st.error(err_msg)
 
-        if not enriched_cases and use_fallback:
-            st.caption("법제처 검색 결과가 없어 기본 샘플 판례로 유사도 비교를 수행했습니다.")
-            enriched_cases = FALLBACK_CASES
+        if not enriched_cases:
+            st.warning(f"법제처에서 `{search_kw}` 관련 목록을 가져오지 못했습니다. (OC 키 승인 상태 또는 해외 IP 제한 여부를 확인하세요.)")
+            if use_fallback:
+                enriched_cases = FALLBACK_CASES
 
         matched = rank_cases_by_similarity(processed_input, enriched_cases, top_k=top_k)
 
@@ -377,7 +392,7 @@ if st.button("관련 판례 검색", type="primary"):
                         full_url = (
                             c["detail_link"]
                             if c["detail_link"].startswith("http")
-                            else f"http://www.law.go.kr{c['detail_link']}"
+                            else f"https://www.law.go.kr{c['detail_link']}"
                         )
                         st.markdown(f"[법제처 판례 상세 페이지 열기]({full_url})")
 
