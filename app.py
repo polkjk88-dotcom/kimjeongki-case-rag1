@@ -14,6 +14,9 @@ except ImportError:
     HAS_GENAI = False
 
 
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+
 def get_secret(key: str, default: str = "") -> str:
     val = os.getenv(key, "")
     if not val:
@@ -121,7 +124,7 @@ def generate_search_queries(case_input: str) -> list[str]:
                 f"사건 개요:\n{case_input}"
             )
             res = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=GEMINI_MODEL,
                 contents=prompt,
             )
             lines = []
@@ -269,7 +272,7 @@ def rerank_with_gemini_or_tfidf(
                 f"[후보 판례 목록]\n" + "\n\n".join(cand_lines)
             )
             res = client.models.generate_content(
-                model="gemini-2.5-flash",
+                model=GEMINI_MODEL,
                 contents=prompt,
             )
             raw_json = re.search(r"\[.*\]", res.text or "", re.DOTALL)
@@ -357,7 +360,7 @@ def analyze_with_gemini(case_input: str, matched_cases: list[dict]) -> str:
         )
 
         response = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=GEMINI_MODEL,
             contents=prompt,
         )
         if response.text:
@@ -387,7 +390,7 @@ with st.sidebar:
     use_fallback = st.checkbox("API 결과 없을 시 샘플 판례 표시", value=False)
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v1.6 · 판시사항 요약 및 진단")
+    st.caption("**Built by kimjeongki**\nCase-RAG v1.7 · 판시사항 요약 뷰")
 
 raw_input = st.text_area(
     "사건 개요(사실관계, 혐의·쟁점, 피의자 변소 취지 등)를 입력하세요",
