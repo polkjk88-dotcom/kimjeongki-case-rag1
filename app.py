@@ -86,11 +86,9 @@ def summarize_holding(case: dict, max_len: int = 230) -> str:
     """판결문의 '판시사항'을 최우선으로 삼아 핵심 쟁점·요지만 간결하게 추립니다."""
     holding = (case.get("holding") or "").strip()
     if holding:
-        # [1], [2] 여러 항이 있을 때 앞부분 핵심 쟁점 위주로 정리
         cleaned = re.sub(r"\s+", " ", holding)
         if len(cleaned) <= max_len:
             return cleaned
-        # 두 번째 항목([2]) 앞에서 자르거나 문장 단위로 깔끔하게 절단
         second_idx = cleaned.find("[2]")
         if 60 <= second_idx <= max_len:
             return cleaned[:second_idx].strip() + " (외 후속 판시사항)"
@@ -100,7 +98,6 @@ def summarize_holding(case: dict, max_len: int = 230) -> str:
             return cut[: last_period + 1]
         return cut.rstrip() + "..."
 
-    # 판시사항이 비어 있는 하급심 판례의 경우 판결요지/본문에서 보완
     fallback = (case.get("summary") or case.get("full_text") or "").strip()
     if not fallback:
         return "판시사항 정보가 제공되지 않은 판례입니다."
@@ -307,10 +304,13 @@ def rerank_with_gemini_or_tfidf(
     return [{**c, "score": c["tfidf_score"], "holding_digest": ""} for c in candidates[:top_k]]
 
 
-def build_rule_based_summary(case_input: str, matched_cases: list[dict]) -> str:
+def build_rule_based_summary(
+    case_input: str, matched_cases: list[dict], fallback_reason: str = ""
+) -> str:
     input_kws = extract_keywords(case_input, limit=6)
+    reason_badge = f" — 사유: `{fallback_reason}`" if fallback_reason else ""
     lines = [
-        "**1. 입력 사안 추출 키워드 (로컬 요약 모드)**\n"
+        f"**1. 입력 사안 추출 키워드 (로컬 요약 모드{reason_badge})**\n"
         + (", ".join(f"`{k}`" for k in input_kws) if input_kws else "핵심 키워드 추출 제한")
     ]
     if matched_cases:
@@ -324,8 +324,14 @@ def build_rule_based_summary(case_input: str, matched_cases: list[dict]) -> str:
 
 
 def analyze_with_gemini(case_input: str, matched_cases: list[dict]) -> str:
-    if not GEMINI_API_KEY or not HAS_GENAI:
-        return build_rule_based_summary(case_input, matched_cases)
+    if not HAS_GENAI:
+        return build_rule_based_summary(
+            case_input, matched_cases, "google-genai 패키지 미설치(requirements.txt 확인)"
+        )
+    if not GEMINI_API_KEY:
+        return build_rule_based_summary(
+            case_input, matched_cases, "GEMINI_API_KEY 미설정(Streamlit Secrets 확인)"
+        )
 
     try:
         client = genai.Client(api_key=GEMINI_API_KEY)
@@ -354,9 +360,11 @@ def analyze_with_gemini(case_input: str, matched_cases: list[dict]) -> str:
             model="gemini-2.5-flash",
             contents=prompt,
         )
-        return response.text or build_rule_based_summary(case_input, matched_cases)
-    except Exception:
-        return build_rule_based_summary(case_input, matched_cases)
+        if response.text:
+            return response.text
+        return build_rule_based_summary(case_input, matched_cases, "Gemini 빈 응답 반환")
+    except Exception as e:
+        return build_rule_based_summary(case_input, matched_cases, f"API 호출 오류: {e}")
 
 
 st.set_page_config(
@@ -379,7 +387,7 @@ with st.sidebar:
     use_fallback = st.checkbox("API 결과 없을 시 샘플 판례 표시", value=False)
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v1.5 · 판시사항 요약 뷰")
+    st.caption("**Built by kimjeongki**\nCase-RAG v1.6 · 판시사항 요약 및 진단")
 
 raw_input = st.text_area(
     "사건 개요(사실관계, 혐의·쟁점, 피의자 변소 취지 등)를 입력하세요",
@@ -487,11 +495,9 @@ if result:
                     f"적합도: {c.get('score', 0)}"
                 )
 
-                # 기본 화면: 판시사항 핵심 요약만 표시
                 holding_summary = c.get("holding_digest") or summarize_holding(c, max_len=230)
                 st.write(f"**판시사항 요지:** {holding_summary}")
 
-                # 클릭 시에만 판시사항 원문 전체, 판결요지, 주문·이유 전문 열람
                 with st.expander("📄 판시사항 원문 · 판결요지 · 판례 전문 펼쳐보기"):
                     if c.get("holding"):
                         st.markdown("**[판시사항 원문]**")
