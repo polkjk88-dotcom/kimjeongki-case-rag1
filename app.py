@@ -53,6 +53,17 @@ STOPWORDS = {
     "사건", "피의자", "피해자", "혐의", "관련", "경우", "사실", "내용",
     "진술", "확인", "정황", "대한", "위해", "통해", "기록", "발견",
     "진행", "조사", "판단", "인정", "여부", "부분", "자료", "정보",
+    "부인", "진술함", "변소", "사례", "기준",
+}
+
+LEGAL_TERM_HINTS = {
+    "영업비밀": "영업비밀 부정한 목적",
+    "부정경쟁방지법": "영업비밀 누설 목적",
+    "기술유출": "영업비밀 부정취득",
+    "횡령": "업무상횡령 불법영득의사",
+    "배임": "업무상배임 임무위배",
+    "사기": "사기 편취 범의",
+    "보이스피싱": "사기 미필적 고의",
 }
 
 
@@ -79,22 +90,33 @@ def extract_search_query(case_input: str) -> str:
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
             prompt = (
-                "다음 사건 개요에서 법제처 판례 검색에 가장 적합한 핵심 법률 키워드 1~2개만 "
-                "공백으로 구분해 출력하세요. 설명이나 문장 부호는 붙이지 마세요.\n\n"
+                "당신은 대한민국 법제처 국가법령정보센터 판례 검색 전문가입니다.\n"
+                "아래 사건 개요를 읽고, 대법원 판례의 판시사항·판결요지에 실제로 등장하는 "
+                "핵심 법률·조문·구성요건 용어 2~3단어만 공백으로 구분해 출력하세요.\n"
+                "규칙:\n"
+                "1. 일상어나 수사 실무 표현을 판결문 법률 용어로 변환할 것 "
+                "(예: 유출 고의성 부인 → 영업비밀 부정한 목적, 돈 떼먹을 고의 → 사기 편취 범의, "
+                "회사 돈 유용 → 업무상횡령 불법영득의사, 알면서 계좌 제공 → 사기 미필적 고의).\n"
+                "2. 조사, 문장부호, 따옴표, 설명, 줄바꿈 없이 검색어 단어만 출력할 것.\n\n"
                 f"사건 개요:\n{case_input}"
             )
             res = client.models.generate_content(
                 model="gemini-2.5-flash",
                 contents=prompt,
             )
-            kw = (res.text or "").strip().replace("\n", " ")
+            kw = re.sub(r"[\"'.,!?·\n\r]+", " ", (res.text or "")).strip()
+            kw = re.sub(r"\s+", " ", kw)
             if kw:
                 return kw[:60]
         except Exception:
             pass
 
+    for trigger, mapped_query in LEGAL_TERM_HINTS.items():
+        if trigger in case_input:
+            return mapped_query
+
     keywords = extract_keywords(case_input, limit=2)
-    return " ".join(keywords) if keywords else "영업비밀"
+    return " ".join(keywords) if keywords else "영업비밀 부정한 목적"
 
 
 def search_law_prec_list(oc: str, query: str, display: int = 8) -> tuple[list[dict], str]:
@@ -264,26 +286,26 @@ st.set_page_config(
     layout="wide",
 )
 st.title("사건 내용 기반 판례 검색기")
-st.caption("사건 개요에서 핵심 쟁점 키워드를 뽑아 국가법령정보(법제처) 판례를 검색하고 비교합니다.")
+st.caption("사건 개요에서 판례 법률 용어를 자동 추출해 국가법령정보(법제처) 판례를 검색하고 비교합니다.")
 
 with st.sidebar:
     st.header("검색 옵션 설정")
     custom_query = st.text_input(
-        "검색어 직접 지정 (비우면 사건 내용에서 자동 추출)",
+        "검색어 직접 지정 (비우면 판례 법률 용어로 자동 변환)",
         value="",
-        placeholder="예) 업무상횡령, 영업비밀, 보이스피싱",
+        placeholder="예) 영업비밀 부정한 목적, 업무상횡령 불법영득의사",
     )
-    fetch_count = st.slider("1차 목록 조회 건수", min_value=3, max_value=15, value=6)
+    fetch_count = st.slider("1차 목록 조회 건수", min_value=3, max_value=15, value=8)
     top_k = st.slider("최종 표시 판례 수", min_value=1, max_value=5, value=3)
     use_fallback = st.checkbox("API 결과 없을 시 샘플 판례 표시", value=True)
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v1.0 · Law.go.kr 연동")
+    st.caption("**Built by kimjeongki**\nCase-RAG v1.1 · Law.go.kr 연동")
 
 raw_input = st.text_area(
-    "사건 개요(사실관계, 혐의·쟁점, 경위 등)를 입력하세요",
+    "사건 개요(사실관계, 혐의·쟁점, 피의자 변소 취지 등)를 입력하세요",
     height=180,
-    placeholder="예) 퇴사자들이 반납한 노트북에서 영업비밀 유출을 공모한 카카오톡 메시지 송수신 기록이 발견됨...",
+    placeholder="예) 부정경쟁방지법위반 사건에서 피의자들이 퇴직 직전 설계도면을 개인 메일로 전송했으나 업무 참고용이었다며 유출 고의성을 부인하는 경우의 고의성·부정한 목적 판단 기준...",
 )
 
 enable_mask = st.checkbox("외부 전송 전 주민번호·연락처·계좌번호 패턴 자동 마스킹", value=True)
