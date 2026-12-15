@@ -36,6 +36,7 @@ FALLBACK_CASES = [
         "statute": "형법 제355조 제1항, 제356조",
         "summary": "위탁받은 금원의 사용처 불명 및 개인적 소비와 불법영득의사 인정 여부.",
         "holding": "임의로 인출하여 용도를 소명하지 못하거나 개인 채무 변제 등에 사용한 경우 불법영득의사가 인정될 수 있다.",
+        "full_text": "【이 유】 상고이유를 판단한다. 타인의 재물을 보관하는 자가 위탁의 취지에 반하여 임의로 인출한 뒤 사용처를 합리적으로 소명하지 못하고 개인 채무 변제 등에 소비한 사정이 인정된다면 불법영득의사를 추단할 수 있다.",
         "detail_link": "",
     },
     {
@@ -46,6 +47,7 @@ FALLBACK_CASES = [
         "statute": "부정경쟁방지법 제2조 제2호, 제18조 제2항",
         "summary": "퇴직 직전 기술자료·데이터 반출 시 비밀관리성과 부정한 이익 목적 판단.",
         "holding": "합리적 노력에 의해 비밀로 유지되고 경제적 가치를 가지는 정보라면 반출 경위·정황에 따라 목적을 추단할 수 있다.",
+        "full_text": "【이 유】 상고이유를 판단한다. 영업비밀을 취득·사용하거나 제3자에게 누설하려는 부정한 이익 또는 손해 가해의 목적은 피고인이 이를 부인하는 경우 사물의 성질상 그와 상당한 관련성이 있는 간접사실 또는 정황사실을 증명하는 방법에 의하여 증명할 수밖에 없다.",
         "detail_link": "",
     },
 ]
@@ -80,8 +82,20 @@ def extract_keywords(text: str, limit: int = 6) -> list[str]:
     return seen
 
 
+def make_short_digest(case: dict, max_len: int = 220) -> str:
+    """처음 카드에 보여줄 핵심 요지 2~3문장만 깔끔하게 추립니다."""
+    base = (case.get("summary") or case.get("holding") or case.get("full_text") or "").strip()
+    base = re.sub(r"^\[?\d+\]?\s*", "", base)
+    if len(base) <= max_len:
+        return base
+    cut = base[:max_len]
+    last_period = cut.rfind(".")
+    if last_period > 80:
+        return cut[: last_period + 1]
+    return cut.rstrip() + "..."
+
+
 def generate_search_queries(case_input: str) -> list[str]:
-    """사건 개요에서 법제처 본문 검색용 키워드 조합 3개를 생성합니다."""
     if GEMINI_API_KEY and HAS_GENAI:
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
@@ -122,7 +136,7 @@ def search_law_prec_list(oc: str, query: str, display: int = 8) -> tuple[list[di
         "OC": oc.strip(),
         "target": "prec",
         "type": "XML",
-        "search": 2,  # 1: 사건명, 2: 본문(판시사항·요지·내용 포함) 검색
+        "search": 2,
         "query": query,
         "display": display,
     }
@@ -177,22 +191,31 @@ def fetch_law_prec_detail(oc: str, seq_no: str) -> dict:
         resp.raise_for_status()
         root = ET.fromstring(resp.text)
 
-        def clean_tag(tag_name: str) -> str:
+        def clean_tag(tag_name: str, preserve_breaks: bool = False) -> str:
             raw = root.findtext(f".//{tag_name}") or ""
+            if preserve_breaks:
+                raw = re.sub(r"<br\s*/?>|</p>|</div>", "\n", raw, flags=re.IGNORECASE)
+                cleaned = re.sub(r"<[^>]+>", "", raw)
+                cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+                return cleaned.strip()
             cleaned = re.sub(r"<[^>]+>", " ", raw)
             return re.sub(r"\s+", " ", cleaned).strip()
 
+        full_text = clean_tag("판례내용", preserve_breaks=True)
+        summary = clean_tag("판결요지")
+        holding = clean_tag("판시사항")
+
         return {
             "statute": clean_tag("참조조문") or "법제처 본문 참조",
-            "summary": clean_tag("판결요지") or clean_tag("판례내용")[:450],
-            "holding": clean_tag("판시사항") or clean_tag("판결요지")[:450],
+            "summary": summary,
+            "holding": holding,
+            "full_text": full_text,
         }
     except Exception:
         return {}
 
 
 def is_criminal_case(case_no: str) -> bool:
-    """사건번호에 형사 부호(도, 노, 고단, 고합, 초 등)가 포함되는지 확인합니다."""
     return bool(re.search(r"\d{2,4}(도|노|고단|고합|고정|로|모)\d+", case_no))
 
 
@@ -202,7 +225,6 @@ def rerank_with_gemini_or_tfidf(
     if not cases:
         return []
 
-    # 1차: TF-IDF로 상위 10개 후보 압축
     corpus = [
         f"{c.get('title', '')} {c.get('statute', '')} {c.get('holding', '')} {c.get('summary', '')}"
         for c in cases
@@ -217,7 +239,6 @@ def rerank_with_gemini_or_tfidf(
         for i in candidate_indices
     ]
 
-    # 2차: Gemini가 실제 쟁점 부합도(0~100점)를 평가해 엉뚱한 판례 제거
     if GEMINI_API_KEY and HAS_GENAI:
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
@@ -253,8 +274,8 @@ def rerank_with_gemini_or_tfidf(
                 reranked = []
                 for idx, c in enumerate(candidates):
                     rel_score = score_map.get(idx, 0)
-                    if rel_score >= 30:  # 30점 미만 무관 판례 제외
-                        reranked.append({**c, "score": f"{rel_score}점 (AI 적합도)"})
+                    if rel_score >= 30:
+                        reranked.append({**c, "score": f"{rel_score}점"})
                 reranked.sort(
                     key=lambda x: int(re.match(r"\d+", str(x["score"])).group(0)),
                     reverse=True,
@@ -276,11 +297,9 @@ def build_rule_based_summary(case_input: str, matched_cases: list[dict]) -> str:
     if matched_cases:
         lines.append("**2. 상위 판례 대조 요약**")
         for c in matched_cases:
-            holding_short = (c.get("holding") or c.get("summary") or "")[:180]
             lines.append(
                 f"- **{c.get('court', '')} {c.get('case_no', '')}** ({c.get('title', '')})\n"
-                f"  - 참조조문: {c.get('statute') or '-'}\n"
-                f"  - 핵심 요지: {holding_short}"
+                f"  - 핵심 요지: {make_short_digest(c, 180)}"
             )
     return "\n\n".join(lines)
 
@@ -326,7 +345,7 @@ st.set_page_config(
     layout="wide",
 )
 st.title("사건 내용 기반 판례 검색기")
-st.caption("사건 개요에서 판례 법률 용어를 추출해 국가법령정보(법제처) 본문을 다중 검색하고 AI가 정밀 선별합니다.")
+st.caption("핵심 요지를 먼저 간결하게 확인하고, 필요한 판례만 펼쳐서 전문을 열람할 수 있습니다.")
 
 with st.sidebar:
     st.header("검색 옵션 설정")
@@ -341,15 +360,18 @@ with st.sidebar:
     use_fallback = st.checkbox("API 결과 없을 시 샘플 판례 표시", value=False)
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v1.3 · Law.go.kr 본문 정밀검색")
+    st.caption("**Built by kimjeongki**\nCase-RAG v1.4 · 요지 우선 뷰")
 
 raw_input = st.text_area(
     "사건 개요(사실관계, 혐의·쟁점, 피의자 변소 취지 등)를 입력하세요",
-    height=180,
+    height=160,
     placeholder="예) 부정경쟁방지법위반 사건에서 피의자들이 퇴직 직전 설계도면을 개인 메일로 전송했으나 업무 참고용이었다며 유출 고의성을 부인하는 경우의 고의성·부정한 목적 판단 기준...",
 )
 
 enable_mask = st.checkbox("외부 전송 전 주민번호·연락처·계좌번호 패턴 자동 마스킹", value=True)
+
+if "search_result" not in st.session_state:
+    st.session_state["search_result"] = None
 
 if st.button("관련 판례 검색", type="primary"):
     if not raw_input.strip():
@@ -359,18 +381,13 @@ if st.button("관련 판례 검색", type="primary"):
     else:
         processed_input = mask_sensitive_text(raw_input) if enable_mask else raw_input
 
-        if enable_mask and processed_input != raw_input:
-            with st.expander("마스킹 적용된 입력 텍스트 확인"):
-                st.write(processed_input)
-
         queries = (
             [custom_query.strip()]
             if custom_query.strip()
             else generate_search_queries(processed_input)
         )
-        st.info(f"**적용된 다중 본문 검색어:** `{'` / `'.join(queries)}`")
 
-        with st.spinner("법제처 판례 본문 검색 및 AI 정밀 선별 중..."):
+        with st.spinner("법제처 판례 본문 검색 및 핵심 요지 정리 중..."):
             dedup_map = {}
             last_err = ""
 
@@ -385,61 +402,100 @@ if st.button("관련 판례 검색", type="primary"):
 
             candidates_raw = list(dedup_map.values())
 
-            # 형사 사건 우선 필터 적용 (형사 판례가 2건 이상 있으면 형사 판례만 남김)
             if criminal_only and candidates_raw:
                 crim_list = [c for c in candidates_raw if is_criminal_case(c.get("case_no", ""))]
                 if len(crim_list) >= 2:
                     candidates_raw = crim_list
 
             enriched_cases = []
-            for item in candidates_raw[:15]:  # 속도 유지를 위해 상위 15건 본문 조회
+            for item in candidates_raw[:15]:
                 detail = fetch_law_prec_detail(LAW_OC, item["seq_no"])
                 enriched_cases.append({
                     **item,
                     "statute": detail.get("statute", ""),
                     "summary": detail.get("summary", ""),
                     "holding": detail.get("holding", ""),
+                    "full_text": detail.get("full_text", ""),
                 })
 
-        if last_err and not enriched_cases:
-            st.error(last_err)
-
+        used_fallback = False
         if not enriched_cases and use_fallback:
-            st.caption("법제처 검색 결과가 없어 기본 샘플 판례를 표시합니다.")
             enriched_cases = FALLBACK_CASES
+            used_fallback = True
 
         matched = rerank_with_gemini_or_tfidf(processed_input, enriched_cases, top_k=top_k)
+        analysis = analyze_with_gemini(processed_input, matched) if matched else ""
 
-        st.subheader("쟁점·판례 비교 요약")
-        if matched:
-            analysis = analyze_with_gemini(processed_input, matched)
-            st.markdown(analysis)
-        else:
-            st.warning("입력하신 사안의 쟁점과 부합하는 판례를 찾지 못했습니다. 사이드바에 핵심 죄명/조문 키워드를 직접 입력해 보세요.")
+        st.session_state["search_result"] = {
+            "masked_text": processed_input if (enable_mask and processed_input != raw_input) else "",
+            "queries": queries,
+            "last_err": last_err if not enriched_cases else "",
+            "used_fallback": used_fallback,
+            "matched": matched,
+            "analysis": analysis,
+        }
 
-        st.divider()
-        st.subheader("선별된 유사 판례")
-        if matched:
-            for c in matched:
-                with st.container(border=True):
-                    header_title = f"### {c.get('court', '')} {c.get('case_no', '')} — {c.get('title', '')}"
-                    st.markdown(header_title)
-                    st.write(
-                        f"**선고일:** {c.get('date', '-')} | "
-                        f"**참조조문:** {c.get('statute') or '-'} | "
-                        f"**적합도:** `{c.get('score', 0)}`"
-                    )
+result = st.session_state.get("search_result")
+
+if result:
+    if result["masked_text"]:
+        with st.expander("마스킹 적용된 입력 텍스트 확인"):
+            st.write(result["masked_text"])
+
+    st.info(f"**적용된 다중 본문 검색어:** `{'` / `'.join(result['queries'])}`")
+
+    if result["last_err"]:
+        st.error(result["last_err"])
+
+    if result["used_fallback"]:
+        st.caption("법제처 검색 결과가 없어 기본 샘플 판례를 표시합니다.")
+
+    st.subheader("쟁점·판례 비교 요약")
+    if result["matched"]:
+        st.markdown(result["analysis"])
+    else:
+        st.warning("입력하신 사안의 쟁점과 부합하는 판례를 찾지 못했습니다. 사이드바에 핵심 죄명/조문 키워드를 직접 입력해 보세요.")
+
+    st.divider()
+    st.subheader("선별된 유사 판례 (핵심 요지)")
+    if result["matched"]:
+        for c in result["matched"]:
+            with st.container(border=True):
+                st.markdown(f"#### {c.get('court', '')} {c.get('case_no', '')} — {c.get('title', '')}")
+                st.caption(
+                    f"선고일: {c.get('date', '-')} | "
+                    f"참조조문: {c.get('statute') or '-'} | "
+                    f"적합도: {c.get('score', 0)}"
+                )
+
+                # 기본 화면에서는 짧은 핵심 요지만 간결하게 표시
+                digest = make_short_digest(c, max_len=240)
+                st.write(f"**핵심 요지:** {digest or '요지 정보가 제공되지 않은 판례입니다.'}")
+
+                # 클릭 시에만 판시사항·요지 전문·주문/이유 본문 열람
+                with st.expander("📄 판시사항 및 판례 전문 펼쳐보기"):
                     if c.get("holding"):
-                        st.info(f"**판시사항:** {c['holding']}")
+                        st.markdown("**[판시사항]**")
+                        st.write(c["holding"])
                     if c.get("summary"):
-                        st.write(f"**판결요지 / 본문 요약:** {c['summary']}")
+                        st.markdown("**[판결요지 전문]**")
+                        st.write(c["summary"])
+                    if c.get("full_text"):
+                        st.markdown("**[판례 본문 (주문·이유)]**")
+                        st.text_area(
+                            label="판례 본문",
+                            value=c["full_text"],
+                            height=320,
+                            label_visibility="collapsed",
+                            key=f"full_{c.get('seq_no') or c.get('case_no')}",
+                        )
                     if c.get("detail_link"):
                         full_url = (
                             c["detail_link"]
                             if c["detail_link"].startswith("http")
                             else f"https://www.law.go.kr{c['detail_link']}"
                         )
-                        st.markdown(f"[법제처 판례 상세 페이지 열기]({full_url})")
+                        st.markdown(f"[🔗 국가법령정보센터 원문 페이지에서 보기]({full_url})")
 
 st.divider()
 st.caption("© 2026 kimjeongki · 사건 내용 기반 판례 검색기 | 공유 링크 사용 시 실제 사건 기록·개인정보 입력은 피해 주세요.")
