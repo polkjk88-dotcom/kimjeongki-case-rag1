@@ -29,6 +29,7 @@ def get_secret(key: str, default: str = "") -> str:
 
 LAW_OC = get_secret("LAW_OC")
 GEMINI_API_KEY = get_secret("GEMINI_API_KEY")
+ACCESS_CODE = get_secret("APP_ACCESS_CODE")
 
 FALLBACK_CASES = [
     {
@@ -59,7 +60,8 @@ STOPWORDS = {
     "사건", "피의자", "피해자", "혐의", "관련", "경우", "사실", "내용",
     "진술", "확인", "정황", "대한", "위해", "통해", "기록", "발견",
     "진행", "조사", "판단", "인정", "여부", "부분", "자료", "정보",
-    "부인", "진술함", "변소", "사례", "기준",
+    "부인", "진술함", "변소", "사례", "기준", "사람", "상황", "문제",
+    "때문", "정도", "생각", "그냥", "조금", "완전",
 }
 
 HEADERS = {
@@ -109,39 +111,57 @@ def summarize_holding(case: dict, max_len: int = 230) -> str:
     return fallback[:max_len].rstrip() + "..."
 
 
-def generate_search_queries(case_input: str) -> list[str]:
+def analyze_case_issues_and_queries(case_input: str) -> tuple[list[str], list[str]]:
+    """일상어 사건 묘사(형사·민사·경제·기술·생활 분쟁 등)에서 핵심 법적 쟁점과 검색어 조합을 추출합니다."""
     if GEMINI_API_KEY and HAS_GENAI:
         try:
             client = genai.Client(api_key=GEMINI_API_KEY)
             prompt = (
-                "당신은 대한민국 법제처 국가법령정보센터 판례 검색 전문가입니다.\n"
-                "아래 사건 개요에 딱 맞는 대법원·하급심 판례를 찾기 위해 법제처 API(본문 검색)에 입력할 "
-                "검색어 조합 3개를 만들어 한 줄에 하나씩만 출력하세요.\n"
-                "규칙:\n"
-                "1. 각 줄은 2단어 조합으로 작성할 것 (예: 부정경쟁방지법 영업비밀 / 영업비밀 부정한 / 영업비밀 누설).\n"
-                "2. 조사, 번호, 기호, 설명 없이 검색어만 3줄 출력할 것.\n"
-                "3. 일상어 대신 판례 판시사항·요지에 쓰이는 법률 용어를 사용할 것.\n\n"
-                f"사건 개요:\n{case_input}"
+                "당신은 형사·민사·경제·기술·생활 분쟁을 아우르는 대한민국 판례 리서치 전문가입니다.\n"
+                "사용자가 일상어로 쓴 사건 이야기를 읽고, 해당 사안의 핵심 법적 쟁점과 "
+                "법제처 국가법령정보센터 판례 본문 검색에 적합한 검색어 조합을 만들어 주세요.\n\n"
+                "반드시 아래 JSON 객체 형식으로만 출력하세요.\n"
+                "{\n"
+                '  "issues": ["핵심 쟁점 1", "핵심 쟁점 2", "핵심 쟁점 3"],\n'
+                '  "queries": ["검색어1 검색어2", "검색어3 검색어4", "검색어5 검색어6", "검색어7 검색어8"]\n'
+                "}\n\n"
+                "작성 규칙:\n"
+                "1. issues는 일상어를 법률적 쟁점으로 번역한 짧은 구문(각 25자 내외)으로 최대 3개 작성하세요.\n"
+                "   (예: 고의·범의 인정 여부, 간접사실에 의한 증명, 손해배상 범위 및 인과관계, 계약 해제·원상회복)\n"
+                "2. queries는 각 항목을 판례 판시사항·요지·본문에 자주 쓰이는 법률 용어 2~3단어로 작성하세요.\n"
+                "3. 구어체 문장이나 조사 위주 표현은 피하고, 쟁점의 인정 기준·입증 방법·예외 사유를 포착할 수 있게 구성하세요.\n\n"
+                f"[일상어 사건 내용]\n{case_input}"
             )
             res = client.models.generate_content(
                 model=GEMINI_MODEL,
                 contents=prompt,
             )
-            lines = []
-            for raw_line in (res.text or "").splitlines():
-                cleaned = re.sub(r"^[\d\.\-\*\s]+|[\"'.,!?·]+", " ", raw_line).strip()
-                cleaned = re.sub(r"\s+", " ", cleaned)
-                if cleaned and cleaned not in lines:
-                    lines.append(cleaned[:40])
-            if lines:
-                return lines[:3]
+            match = re.search(r"\{.*\}", res.text or "", re.DOTALL)
+            if match:
+                data = json.loads(match.group(0))
+                issues = [
+                    str(x).strip()
+                    for x in data.get("issues", [])
+                    if str(x).strip()
+                ][:3]
+                queries = []
+                for q in data.get("queries", []):
+                    cleaned = re.sub(r"[\"'.,!?·()\[\]]+", " ", str(q)).strip()
+                    cleaned = re.sub(r"\s+", " ", cleaned)[:40]
+                    if cleaned and cleaned not in queries:
+                        queries.append(cleaned)
+                if queries:
+                    return issues, queries[:4]
         except Exception:
             pass
 
     kws = extract_keywords(case_input, limit=3)
-    if len(kws) >= 2:
-        return [f"{kws[0]} {kws[1]}", kws[0]]
-    return [kws[0]] if kws else ["영업비밀"]
+    fallback_queries = (
+        [f"{kws[0]} {kws[1]}", kws[0]]
+        if len(kws) >= 2
+        else (kws[:1] or ["판단 기준"])
+    )
+    return [], fallback_queries
 
 
 def search_law_prec_list(oc: str, query: str, display: int = 8) -> tuple[list[dict], str]:
@@ -230,20 +250,26 @@ def is_criminal_case(case_no: str) -> bool:
 
 
 def rerank_with_gemini_or_tfidf(
-    case_input: str, cases: list[dict], top_k: int = 3
+    case_input: str,
+    cases: list[dict],
+    top_k: int = 3,
+    issues: list[str] | None = None,
 ) -> list[dict]:
     if not cases:
         return []
+
+    issue_context = " ".join(issues or [])
+    query_text = f"{case_input} {issue_context}".strip()
 
     corpus = [
         f"{c.get('title', '')} {c.get('statute', '')} {c.get('holding', '')} {c.get('summary', '')}"
         for c in cases
     ]
     vectorizer = TfidfVectorizer()
-    tfidf_matrix = vectorizer.fit_transform(corpus + [case_input])
+    tfidf_matrix = vectorizer.fit_transform(corpus + [query_text])
     scores = cosine_similarity(tfidf_matrix[-1], tfidf_matrix[:-1]).flatten()
 
-    candidate_indices = scores.argsort()[::-1][: min(len(cases), 10)]
+    candidate_indices = scores.argsort()[::-1][: min(len(cases), 12)]
     candidates = [
         {**cases[i], "tfidf_score": round(float(scores[i]), 3)}
         for i in candidate_indices
@@ -257,273 +283,10 @@ def rerank_with_gemini_or_tfidf(
                 cand_lines.append(
                     f"[{idx}] {c.get('court')} {c.get('case_no')} | 사건명: {c.get('title')}\n"
                     f"참조조문: {c.get('statute')}\n"
-                    f"판시사항: {c.get('holding', '')[:350]}\n"
-                    f"판결요지: {c.get('summary', '')[:250]}"
+                    f"판시사항: {c.get('holding', '')[:380]}\n"
+                    f"판결요지: {c.get('summary', '')[:260]}"
                 )
 
+            issue_block = f"추출된 핵심 쟁점: {', '.join(issues)}\n\n" if issues else ""
             prompt = (
-                "당신은 법률·수사 실무자를 위한 판례 정밀 선별기입니다.\n"
-                "아래 [사건 개요]의 법적 쟁점과 [후보 판례 목록] 각 판례의 관련성을 0~100점으로 평가하고, "
-                "해당 판례의 판시사항 핵심을 1~2문장으로 간결히 요약하세요.\n"
-                "- 쟁점이 전혀 다른 엉뚱한 판례는 20점 이하를 부여하세요.\n"
-                "- 반드시 JSON 배열 형식으로만 출력하세요. "
-                "예: [{\"idx\": 0, \"score\": 92, \"holding_digest\": \"판시사항 핵심 요약...\"}]\n\n"
-                f"[사건 개요]\n{case_input}\n\n"
-                f"[후보 판례 목록]\n" + "\n\n".join(cand_lines)
-            )
-            res = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-            )
-            raw_json = re.search(r"\[.*\]", res.text or "", re.DOTALL)
-            if raw_json:
-                scored_list = json.loads(raw_json.group(0))
-                info_map = {
-                    int(item["idx"]): (
-                        int(item.get("score", 0)),
-                        str(item.get("holding_digest", "")).strip(),
-                    )
-                    for item in scored_list
-                    if "idx" in item
-                }
-                reranked = []
-                for idx, c in enumerate(candidates):
-                    rel_score, ai_digest = info_map.get(idx, (0, ""))
-                    if rel_score >= 30:
-                        reranked.append({
-                            **c,
-                            "score": f"{rel_score}점",
-                            "holding_digest": ai_digest,
-                        })
-                reranked.sort(
-                    key=lambda x: int(re.match(r"\d+", str(x["score"])).group(0)),
-                    reverse=True,
-                )
-                if reranked:
-                    return reranked[:top_k]
-        except Exception:
-            pass
-
-    return [{**c, "score": c["tfidf_score"], "holding_digest": ""} for c in candidates[:top_k]]
-
-
-def build_rule_based_summary(
-    case_input: str, matched_cases: list[dict], fallback_reason: str = ""
-) -> str:
-    input_kws = extract_keywords(case_input, limit=6)
-    reason_badge = f" — 사유: `{fallback_reason}`" if fallback_reason else ""
-    lines = [
-        f"**1. 입력 사안 추출 키워드 (로컬 요약 모드{reason_badge})**\n"
-        + (", ".join(f"`{k}`" for k in input_kws) if input_kws else "핵심 키워드 추출 제한")
-    ]
-    if matched_cases:
-        lines.append("**2. 상위 판례 판시사항 대조**")
-        for c in matched_cases:
-            lines.append(
-                f"- **{c.get('court', '')} {c.get('case_no', '')}** ({c.get('title', '')})\n"
-                f"  - 판시사항 요지: {summarize_holding(c, 180)}"
-            )
-    return "\n\n".join(lines)
-
-
-def analyze_with_gemini(case_input: str, matched_cases: list[dict]) -> str:
-    if not HAS_GENAI:
-        return build_rule_based_summary(
-            case_input, matched_cases, "google-genai 패키지 미설치(requirements.txt 확인)"
-        )
-    if not GEMINI_API_KEY:
-        return build_rule_based_summary(
-            case_input, matched_cases, "GEMINI_API_KEY 미설정(Streamlit Secrets 확인)"
-        )
-
-    try:
-        client = genai.Client(api_key=GEMINI_API_KEY)
-        cases_text = "\n\n".join(
-            [
-                f"[{c.get('court', '')} {c.get('case_no', '')} / {c.get('date', '')}] {c.get('title', '')}\n"
-                f"- 참조조문: {c.get('statute', '')}\n"
-                f"- 판시사항: {c.get('holding', '')[:600]}\n"
-                f"- 판결요지: {c.get('summary', '')[:500]}"
-                for c in matched_cases
-            ]
-        )
-
-        prompt = (
-            "당신은 법률·수사 실무자를 돕는 판례 분석 보조자입니다.\n"
-            "반드시 아래 '선별된 판례'에 포함된 사건번호만 인용하고, 없는 판례를 지어내지 마세요.\n\n"
-            f"[입력된 사건 개요]\n{case_input}\n\n"
-            f"[선별된 판례]\n{cases_text}\n\n"
-            "다음 항목으로 간결하게 정리해 주세요:\n"
-            "1. 본 사안의 핵심 쟁점 및 법리 판단 기준\n"
-            "2. 가장 부합하는 판례와 그 이유\n"
-            "3. 사실관계 입증 또는 피의자 변소 탄핵 시 확인할 포인트"
-        )
-
-        response = client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=prompt,
-        )
-        if response.text:
-            return response.text
-        return build_rule_based_summary(case_input, matched_cases, "Gemini 빈 응답 반환")
-    except Exception as e:
-        return build_rule_based_summary(case_input, matched_cases, f"API 호출 오류: {e}")
-
-
-st.set_page_config(
-    page_title="사건 기반 판례 검색기 · kimjeongki",
-    layout="wide",
-)
-st.title("사건 내용 기반 판례 검색기")
-st.caption("판결문의 판시사항 요지를 먼저 간결하게 확인하고, 필요한 판례만 펼쳐서 전문을 열람할 수 있습니다.")
-
-with st.sidebar:
-    st.header("검색 옵션 설정")
-    custom_query = st.text_input(
-        "검색어 직접 지정 (비우면 3개 법률 키워드 조합 자동 검색)",
-        value="",
-        placeholder="예) 부정경쟁방지법 영업비밀",
-    )
-    criminal_only = st.checkbox("형사 사건(도·노·고단 등) 우선 필터링", value=True)
-    fetch_count = st.slider("검색어당 1차 조회 건수", min_value=5, max_value=15, value=8)
-    top_k = st.slider("최종 표시 판례 수", min_value=1, max_value=5, value=3)
-    use_fallback = st.checkbox("API 결과 없을 시 샘플 판례 표시", value=False)
-
-    st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v1.7 · 판시사항 요약 뷰")
-
-raw_input = st.text_area(
-    "사건 개요(사실관계, 혐의·쟁점, 피의자 변소 취지 등)를 입력하세요",
-    height=160,
-    placeholder="예) 부정경쟁방지법위반 사건에서 피의자들이 퇴직 직전 설계도면을 개인 메일로 전송했으나 업무 참고용이었다며 유출 고의성을 부인하는 경우의 고의성·부정한 목적 판단 기준...",
-)
-
-enable_mask = st.checkbox("외부 전송 전 주민번호·연락처·계좌번호 패턴 자동 마스킹", value=True)
-
-if "search_result" not in st.session_state:
-    st.session_state["search_result"] = None
-
-if st.button("관련 판례 검색", type="primary"):
-    if not raw_input.strip():
-        st.warning("사건 내용을 먼저 입력해 주세요.")
-    elif not LAW_OC:
-        st.error("서버에 법제처 인증키(LAW_OC)가 설정되지 않았습니다. Streamlit Secrets를 확인해 주세요.")
-    else:
-        processed_input = mask_sensitive_text(raw_input) if enable_mask else raw_input
-
-        queries = (
-            [custom_query.strip()]
-            if custom_query.strip()
-            else generate_search_queries(processed_input)
-        )
-
-        with st.spinner("법제처 판례 검색 및 판시사항 요지 정리 중..."):
-            dedup_map = {}
-            last_err = ""
-
-            for q in queries:
-                raw_list, err_msg = search_law_prec_list(LAW_OC, q, display=fetch_count)
-                if err_msg:
-                    last_err = err_msg
-                for item in raw_list:
-                    key = item.get("seq_no") or item.get("case_no")
-                    if key and key not in dedup_map:
-                        dedup_map[key] = item
-
-            candidates_raw = list(dedup_map.values())
-
-            if criminal_only and candidates_raw:
-                crim_list = [c for c in candidates_raw if is_criminal_case(c.get("case_no", ""))]
-                if len(crim_list) >= 2:
-                    candidates_raw = crim_list
-
-            enriched_cases = []
-            for item in candidates_raw[:15]:
-                detail = fetch_law_prec_detail(LAW_OC, item["seq_no"])
-                enriched_cases.append({
-                    **item,
-                    "statute": detail.get("statute", ""),
-                    "holding": detail.get("holding", ""),
-                    "summary": detail.get("summary", ""),
-                    "full_text": detail.get("full_text", ""),
-                })
-
-        used_fallback = False
-        if not enriched_cases and use_fallback:
-            enriched_cases = FALLBACK_CASES
-            used_fallback = True
-
-        matched = rerank_with_gemini_or_tfidf(processed_input, enriched_cases, top_k=top_k)
-        analysis = analyze_with_gemini(processed_input, matched) if matched else ""
-
-        st.session_state["search_result"] = {
-            "masked_text": processed_input if (enable_mask and processed_input != raw_input) else "",
-            "queries": queries,
-            "last_err": last_err if not enriched_cases else "",
-            "used_fallback": used_fallback,
-            "matched": matched,
-            "analysis": analysis,
-        }
-
-result = st.session_state.get("search_result")
-
-if result:
-    if result["masked_text"]:
-        with st.expander("마스킹 적용된 입력 텍스트 확인"):
-            st.write(result["masked_text"])
-
-    st.info(f"**적용된 다중 본문 검색어:** `{'` / `'.join(result['queries'])}`")
-
-    if result["last_err"]:
-        st.error(result["last_err"])
-
-    if result["used_fallback"]:
-        st.caption("법제처 검색 결과가 없어 기본 샘플 판례를 표시합니다.")
-
-    st.subheader("쟁점·판례 비교 요약")
-    if result["matched"]:
-        st.markdown(result["analysis"])
-    else:
-        st.warning("입력하신 사안의 쟁점과 부합하는 판례를 찾지 못했습니다. 사이드바에 핵심 죄명/조문 키워드를 직접 입력해 보세요.")
-
-    st.divider()
-    st.subheader("선별된 유사 판례 (판시사항 요지)")
-    if result["matched"]:
-        for c in result["matched"]:
-            with st.container(border=True):
-                st.markdown(f"#### {c.get('court', '')} {c.get('case_no', '')} — {c.get('title', '')}")
-                st.caption(
-                    f"선고일: {c.get('date', '-')} | "
-                    f"참조조문: {c.get('statute') or '-'} | "
-                    f"적합도: {c.get('score', 0)}"
-                )
-
-                holding_summary = c.get("holding_digest") or summarize_holding(c, max_len=230)
-                st.write(f"**판시사항 요지:** {holding_summary}")
-
-                with st.expander("📄 판시사항 원문 · 판결요지 · 판례 전문 펼쳐보기"):
-                    if c.get("holding"):
-                        st.markdown("**[판시사항 원문]**")
-                        st.write(c["holding"])
-                    if c.get("summary"):
-                        st.markdown("**[판결요지]**")
-                        st.write(c["summary"])
-                    if c.get("full_text"):
-                        st.markdown("**[판례 본문 (주문·이유)]**")
-                        st.text_area(
-                            label="판례 본문",
-                            value=c["full_text"],
-                            height=320,
-                            label_visibility="collapsed",
-                            key=f"full_{c.get('seq_no') or c.get('case_no')}",
-                        )
-                    if c.get("detail_link"):
-                        full_url = (
-                            c["detail_link"]
-                            if c["detail_link"].startswith("http")
-                            else f"https://www.law.go.kr{c['detail_link']}"
-                        )
-                        st.markdown(f"[🔗 국가법령정보센터 원문 페이지에서 보기]({full_url})")
-
-st.divider()
-st.caption("© 2026 kimjeongki · 사건 내용 기반 판례 검색기 | 공유 링크 사용 시 실제 사건 기록·개인정보 입력은 피해 주세요.")
+                "당신은 일상어 사안과 판결문 판시사항의 법적 쟁점 일치도를 평가하는 판
