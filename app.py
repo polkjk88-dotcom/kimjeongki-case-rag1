@@ -77,6 +77,44 @@ HEADERS = {
 }
 
 
+def render_top_creator_banner() -> None:
+    st.markdown(
+        """
+        <div style="
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            margin: 2px 0 18px 0;
+        ">
+            <div style="
+                display: inline-flex;
+                align-items: center;
+                gap: 8px;
+                padding: 7px 20px;
+                border-radius: 999px;
+                background: linear-gradient(135deg, #1e293b 0%, #1d4ed8 55%, #0f766e 100%);
+                color: #f8fafc;
+                font-size: 0.92rem;
+                font-weight: 600;
+                letter-spacing: 0.04em;
+                box-shadow: 0 4px 14px rgba(29, 78, 216, 0.22);
+                border: 1px solid rgba(255, 255, 255, 0.18);
+            ">
+                <span style="
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 50%;
+                    background: #38bdf8;
+                    display: inline-block;
+                "></span>
+                <span>개발자 : 김정기</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def mask_sensitive_text(text: str) -> str:
     text = re.sub(r"\b\d{6}-\d{7}\b", "[주민번호마스킹]", text)
     text = re.sub(r"\b01[016789]-?\d{3,4}-?\d{4}\b", "[연락처마스킹]", text)
@@ -705,6 +743,8 @@ st.set_page_config(
     layout="centered",
 )
 
+render_top_creator_banner()
+
 user_registry = parse_user_registry()
 has_code_gate = bool(user_registry or ACCESS_CODE)
 
@@ -787,7 +827,7 @@ with st.sidebar:
                 st.text(f"[{item['time']}] {item['user']} · {item['event']} · {item['detail']}")
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v2.4 · 대화형 쟁점 분석·판시사항·구글/네이버 보조")
+    st.caption("**Built by kimjeongki**\nCase-RAG v2.5 · 대화형 쟁점 분석·판시사항·구글/네이버 보조")
 
 top_col1, top_col2 = st.columns([5, 1])
 with top_col1:
