@@ -13,7 +13,18 @@ except ImportError:
     HAS_GENAI = False
 
 
-DEFAULT_OC = os.getenv("LAW_OC", "rlatjgh260505")
+def get_secret(key: str, default: str = "") -> str:
+    val = os.getenv(key, "")
+    if not val:
+        try:
+            val = st.secrets.get(key, default)
+        except Exception:
+            val = default
+    return str(val).strip()
+
+
+LAW_OC = get_secret("LAW_OC")
+GEMINI_API_KEY = get_secret("GEMINI_API_KEY")
 
 FALLBACK_CASES = [
     {
@@ -63,11 +74,10 @@ def extract_keywords(text: str, limit: int = 6) -> list[str]:
     return seen
 
 
-def extract_search_query(case_input: str, gemini_key: str = "") -> str:
-    api_key = (gemini_key or os.getenv("GEMINI_API_KEY") or "").strip()
-    if api_key and HAS_GENAI:
+def extract_search_query(case_input: str) -> str:
+    if GEMINI_API_KEY and HAS_GENAI:
         try:
-            client = genai.Client(api_key=api_key)
+            client = genai.Client(api_key=GEMINI_API_KEY)
             prompt = (
                 "다음 사건 개요에서 법제처 판례 검색에 가장 적합한 핵심 법률 키워드 1~2개만 "
                 "공백으로 구분해 출력하세요. 설명이나 문장 부호는 붙이지 마세요.\n\n"
@@ -213,13 +223,12 @@ def build_rule_based_summary(case_input: str, matched_cases: list[dict]) -> str:
     return "\n\n".join(lines)
 
 
-def analyze_with_gemini(case_input: str, matched_cases: list[dict], gemini_key: str = "") -> str:
-    api_key = (gemini_key or os.getenv("GEMINI_API_KEY") or "").strip()
-    if not api_key or not HAS_GENAI:
+def analyze_with_gemini(case_input: str, matched_cases: list[dict]) -> str:
+    if not GEMINI_API_KEY or not HAS_GENAI:
         return build_rule_based_summary(case_input, matched_cases)
 
     try:
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=GEMINI_API_KEY)
         cases_text = "\n\n".join(
             [
                 f"[{c.get('court', '')} {c.get('case_no', '')} / {c.get('date', '')}] {c.get('title', '')}\n"
@@ -258,13 +267,7 @@ st.title("사건 내용 기반 판례 검색기")
 st.caption("사건 개요에서 핵심 쟁점 키워드를 뽑아 국가법령정보(법제처) 판례를 검색하고 비교합니다.")
 
 with st.sidebar:
-    st.header("검색 및 API 설정")
-    oc_input = st.text_input("법제처 인증키 (OC)", value=DEFAULT_OC)
-    gemini_key_input = st.text_input(
-        "Gemini API 키 (선택 · 없으면 로컬 요약)",
-        value=os.getenv("GEMINI_API_KEY", ""),
-        type="password",
-    )
+    st.header("검색 옵션 설정")
     custom_query = st.text_input(
         "검색어 직접 지정 (비우면 사건 내용에서 자동 추출)",
         value="",
@@ -288,8 +291,8 @@ enable_mask = st.checkbox("외부 전송 전 주민번호·연락처·계좌번�
 if st.button("관련 판례 검색", type="primary"):
     if not raw_input.strip():
         st.warning("사건 내용을 먼저 입력해 주세요.")
-    elif not oc_input.strip():
-        st.warning("법제처 인증키(OC)를 입력해 주세요.")
+    elif not LAW_OC:
+        st.error("서버에 법제처 인증키(LAW_OC)가 설정되지 않았습니다. 관리자에게 문의하세요.")
     else:
         processed_input = mask_sensitive_text(raw_input) if enable_mask else raw_input
 
@@ -300,16 +303,16 @@ if st.button("관련 판례 검색", type="primary"):
         search_kw = (
             custom_query.strip()
             if custom_query.strip()
-            else extract_search_query(processed_input, gemini_key_input)
+            else extract_search_query(processed_input)
         )
         st.info(f"**적용된 판례 검색어:** `{search_kw}`")
 
         with st.spinner("법제처 판례 목록 및 본문을 불러오는 중..."):
-            raw_list, err_msg = search_law_prec_list(oc_input, search_kw, display=fetch_count)
+            raw_list, err_msg = search_law_prec_list(LAW_OC, search_kw, display=fetch_count)
 
             enriched_cases = []
             for item in raw_list:
-                detail = fetch_law_prec_detail(oc_input, item["seq_no"])
+                detail = fetch_law_prec_detail(LAW_OC, item["seq_no"])
                 enriched_cases.append({
                     **item,
                     "statute": detail.get("statute", ""),
@@ -327,7 +330,7 @@ if st.button("관련 판례 검색", type="primary"):
         matched = rank_cases_by_similarity(processed_input, enriched_cases, top_k=top_k)
 
         st.subheader("쟁점·판례 비교 요약")
-        analysis = analyze_with_gemini(processed_input, matched, gemini_key_input)
+        analysis = analyze_with_gemini(processed_input, matched)
         st.markdown(analysis)
 
         st.divider()
