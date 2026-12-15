@@ -33,6 +33,8 @@ GEMINI_API_KEY = get_secret("GEMINI_API_KEY")
 ACCESS_CODE = get_secret("APP_ACCESS_CODE")
 ACCESS_CODES_JSON = get_secret("APP_ACCESS_CODES_JSON")
 USAGE_LOG_WEBHOOK_URL = get_secret("USAGE_LOG_WEBHOOK_URL")
+NAVER_CLIENT_ID = get_secret("NAVER_CLIENT_ID")
+NAVER_CLIENT_SECRET = get_secret("NAVER_CLIENT_SECRET")
 
 FALLBACK_CASES = [
     {
@@ -67,6 +69,8 @@ STOPWORDS = {
     "때문", "정도", "생각", "그냥", "조금", "완전", "판례", "찾아줘",
 }
 
+AD_PENALTY_WORDS = ("무료상담", "변호사선임", "수임료", "광고", "이벤트", "카톡상담", "실시간상담")
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
@@ -80,13 +84,6 @@ def mask_sensitive_text(text: str) -> str:
 
 
 def parse_user_registry() -> dict[str, dict]:
-    """
-    APP_ACCESS_CODES_JSON 예시:
-    {
-      "CODE-A1": {"user": "동료A", "blocked": false},
-      "CODE-B2": {"user": "동료B", "blocked": true}
-    }
-    """
     if not ACCESS_CODES_JSON:
         return {}
     try:
@@ -284,6 +281,64 @@ def search_law_prec_list(oc: str, query: str, display: int = 8) -> tuple[list[di
         return [], f"법제처 API 연결 오류: {e}"
 
 
+def search_naver_blog_cases(query: str, display: int = 5) -> list[dict]:
+    """네이버 블로그 검색 API로 판례 해설 글을 보조 조회하고 사건번호 단서를 추출합니다."""
+    if not (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET):
+        return []
+
+    url = "https://openapi.naver.com/v1/search/blog.json"
+    headers = {
+        "X-Naver-Client-Id": NAVER_CLIENT_ID,
+        "X-Naver-Client-Secret": NAVER_CLIENT_SECRET,
+    }
+    params = {
+        "query": f"{query} 판례",
+        "display": display,
+        "sort": "sim",
+    }
+    try:
+        resp = requests.get(url, headers=headers, params=params, timeout=10)
+        resp.raise_for_status()
+        raw_items = resp.json().get("items", [])
+
+        scored_items = []
+        seen_links = set()
+        for it in raw_items:
+            link = (it.get("link") or "").strip()
+            if not link or link in seen_links:
+                continue
+            seen_links.add(link)
+
+            title = re.sub(r"<[^>]+>", "", it.get("title") or "").strip()
+            desc = re.sub(r"<[^>]+>", "", it.get("description") or "").strip()
+            blogger = (it.get("bloggername") or "").strip()
+            postdate = (it.get("postdate") or "").strip()
+
+            combined = f"{title} {desc}"
+            case_match = re.search(r"\b\d{2,4}[가-힣]{1,3}\d{2,7}\b", combined)
+            extracted_no = case_match.group(0) if case_match else ""
+
+            ad_hits = sum(1 for w in AD_PENALTY_WORDS if w in combined)
+            quality_score = (2 if extracted_no else 0) - (ad_hits * 2)
+
+            scored_items.append((
+                quality_score,
+                {
+                    "title": title,
+                    "description": desc,
+                    "link": link,
+                    "blogger": blogger,
+                    "postdate": postdate,
+                    "extracted_case_no": extracted_no,
+                },
+            ))
+
+        scored_items.sort(key=lambda x: x[0], reverse=True)
+        return [item for _, item in scored_items[:3]]
+    except Exception:
+        return []
+
+
 def fetch_law_prec_detail(oc: str, seq_no: str) -> dict:
     if not seq_no:
         return {}
@@ -432,6 +487,7 @@ def analyze_conversational_response(
     matched_cases: list[dict],
     issues: list[str] | None = None,
     chat_history: list[dict] | None = None,
+    blog_notes: list[dict] | None = None,
 ) -> str:
     """제미나이나 챗GPT처럼 자연스러운 대화체로 쟁점·판시사항·실무 포인트를 설명하고 후속 질문을 제안합니다."""
     if not HAS_GENAI:
@@ -447,13 +503,22 @@ def analyze_conversational_response(
         client = genai.Client(api_key=GEMINI_API_KEY)
         cases_block = ""
         if matched_cases:
-            cases_block = "[검색·선별된 판례]\n" + "\n\n".join(
+            cases_block = "[검색·선별된 공식 판례]\n" + "\n\n".join(
                 [
                     f"[{c.get('court', '')} {c.get('case_no', '')} / {c.get('date', '')}] {c.get('title', '')}\n"
                     f"- 참조조문: {c.get('statute', '')}\n"
                     f"- 판시사항: {c.get('holding', '')[:650]}\n"
                     f"- 판결요지: {c.get('summary', '')[:500]}"
                     for c in matched_cases
+                ]
+            )
+
+        blog_block = ""
+        if blog_notes:
+            blog_block = "[보조 참고용 네이버 블로그 해설 요약]\n" + "\n".join(
+                [
+                    f"- {b.get('title', '')} ({b.get('blogger', '')}): {b.get('description', '')[:160]}"
+                    for b in blog_notes[:3]
                 ]
             )
 
@@ -468,10 +533,12 @@ def analyze_conversational_response(
         prompt = (
             "당신은 제미나이나 챗GPT처럼 자연스럽고 명확하게 대화하는 법률·판례 리서치 어시스턴트입니다.\n"
             "딱딱한 양식 나열보다 실무자와 대화하듯 매끄럽게 설명하되, 핵심 법리와 판례 근거는 정확히 짚어 주세요.\n"
-            "반드시 아래 '검색·선별된 판례'에 포함된 사건번호만 인용하고, 없는 판례나 사건번호를 지어내지 마세요.\n\n"
+            "반드시 아래 '검색·선별된 공식 판례'에 포함된 사건번호만 인용하고, 없는 판례나 사건번호를 지어내지 마세요.\n"
+            "블로그 요약은 보조 참고 힌트로만 다루고, 공식 판례 판시사항을 최우선으로 삼으세요.\n\n"
             f"{issue_text}"
             f"[최근 대화]\n{history_text}\n\n"
             f"{cases_block}\n\n"
+            f"{blog_block}\n\n"
             f"[사용자 현재 질문/사례]\n{user_message}\n\n"
             "답변 구성 가이드:\n"
             "- 먼저 이 사안에서 어떤 쟁점이 핵심인지 자연스럽게 짚어 주세요.\n"
@@ -528,6 +595,20 @@ def render_case_cards(cases: list[dict], turn_id: int) -> None:
                     st.markdown(f"[🔗 국가법령정보센터 원문 페이지에서 보기]({full_url})")
 
 
+def render_blog_notes(blog_notes: list[dict]) -> None:
+    if not blog_notes:
+        return
+    with st.expander("📝 참고용 네이버 블로그 판례 해설 글 보기 (보조 자료)"):
+        st.caption("공식 판결문이 아닌 블로그 해설 글이므로 원문 판례와 함께 참고해 주세요.")
+        for b in blog_notes:
+            st.markdown(f"- **[{b.get('title', '제목 없음')}]({b.get('link', '')})**")
+            meta_bits = [x for x in [b.get("blogger"), b.get("postdate"), f"추출 사건번호: {b.get('extracted_case_no')}" if b.get("extracted_case_no") else ""] if x]
+            if meta_bits:
+                st.caption(" | ".join(meta_bits))
+            if b.get("description"):
+                st.write(b["description"])
+
+
 st.set_page_config(
     page_title="대화형 판례 어시스턴트 · kimjeongki",
     layout="centered",
@@ -582,6 +663,7 @@ def make_welcome_message() -> dict:
         "issues": [],
         "queries": [],
         "cases": [],
+        "blog_notes": [],
     }
 
 
@@ -595,6 +677,11 @@ with st.sidebar:
         record_usage_event("new_chat", st.session_state["active_user"], "대화 초기화")
         st.rerun()
 
+    st.caption(
+        "네이버 블로그 보조 검색: "
+        + ("**활성**" if (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET) else "**키 미설정**")
+    )
+
     logs = st.session_state.get("usage_logs", [])
     search_count = sum(1 for x in logs if x.get("event") == "search")
     st.caption(f"현재 세션 검색 횟수: **{search_count}회**")
@@ -605,7 +692,7 @@ with st.sidebar:
                 st.text(f"[{item['time']}] {item['user']} · {item['event']} · {item['detail']}")
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v2.0 · 대화형 쟁점 분석 및 판시사항 요약")
+    st.caption("**Built by kimjeongki**\nCase-RAG v2.1 · 대화형 쟁점 분석·판시사항·블로그 보조")
 
 top_col1, top_col2 = st.columns([5, 1])
 with top_col1:
@@ -628,6 +715,8 @@ for turn_idx, msg in enumerate(st.session_state["messages"]):
             render_case_cards(msg["cases"], turn_idx)
             if msg.get("queries"):
                 st.caption(f"적용 본문 검색어: {' / '.join(msg['queries'])}")
+        if msg["role"] == "assistant" and msg.get("blog_notes"):
+            render_blog_notes(msg["blog_notes"])
 
 user_prompt = st.chat_input("사례나 질문을 입력하세요 (예: 퇴사 직전 도면 메일 전송 후 업무용이었다고 부인하는 경우...)")
 
@@ -639,6 +728,7 @@ if user_prompt:
         "issues": [],
         "queries": [],
         "cases": [],
+        "blog_notes": [],
     })
 
     with st.chat_message("user"):
@@ -654,9 +744,10 @@ if user_prompt:
                 "issues": [],
                 "queries": [],
                 "cases": [],
+                "blog_notes": [],
             })
         else:
-            with st.spinner("쟁점 파악 및 판례 판시사항 검토 중..."):
+            with st.spinner("쟁점 파악, 판례 판시사항 및 블로그 해설 검토 중..."):
                 plan = plan_search_from_chat(masked_prompt, st.session_state["messages"])
                 issues = plan.get("issues", [])
                 queries = plan.get("queries", [])
@@ -670,6 +761,8 @@ if user_prompt:
                 )
 
                 matched_cases = []
+                blog_notes = []
+
                 if plan.get("need_search", True) and queries:
                     dedup_map = {}
                     for q in queries:
@@ -678,6 +771,26 @@ if user_prompt:
                             key = item.get("seq_no") or item.get("case_no")
                             if key and key not in dedup_map:
                                 dedup_map[key] = item
+
+                    if NAVER_CLIENT_ID and NAVER_CLIENT_SECRET:
+                        blog_seen = set()
+                        for bq in queries[:2]:
+                            for b_item in search_naver_blog_cases(bq, display=5):
+                                b_link = b_item.get("link")
+                                if b_link and b_link not in blog_seen:
+                                    blog_seen.add(b_link)
+                                    blog_notes.append(b_item)
+                        blog_notes = blog_notes[:4]
+
+                        # 블로그에서 뽑힌 사건번호가 있으면 법제처 공식 판례도 역조회
+                        for b_item in blog_notes:
+                            ext_no = b_item.get("extracted_case_no")
+                            if ext_no:
+                                extra_list, _ = search_law_prec_list(LAW_OC, ext_no, display=3)
+                                for item in extra_list:
+                                    key = item.get("seq_no") or item.get("case_no")
+                                    if key and key not in dedup_map:
+                                        dedup_map[key] = item
 
                     candidates_raw = list(dedup_map.values())
                     if criminal_focus and candidates_raw:
@@ -705,6 +818,7 @@ if user_prompt:
                     matched_cases,
                     issues=issues,
                     chat_history=st.session_state["messages"],
+                    blog_notes=blog_notes,
                 )
 
             if issues:
@@ -718,10 +832,14 @@ if user_prompt:
                 if queries:
                     st.caption(f"적용 본문 검색어: {' / '.join(queries)}")
 
+            if blog_notes:
+                render_blog_notes(blog_notes)
+
             st.session_state["messages"].append({
                 "role": "assistant",
                 "content": reply_text,
                 "issues": issues,
                 "queries": queries if matched_cases else [],
                 "cases": matched_cases,
+                "blog_notes": blog_notes,
             })
