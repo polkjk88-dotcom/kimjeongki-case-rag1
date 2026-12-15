@@ -34,8 +34,8 @@ FALLBACK_CASES = [
         "court": "대법원",
         "date": "2020.11.26",
         "statute": "형법 제355조 제1항, 제356조",
+        "holding": "[1] 타인의 재물을 보관하는 자가 위탁의 취지에 반하여 임의로 인출한 뒤 사용처를 합리적으로 소명하지 못하고 개인 채무 변제 등에 소비한 경우 불법영득의사를 추단할 수 있는지 여부(적극)",
         "summary": "위탁받은 금원의 사용처 불명 및 개인적 소비와 불법영득의사 인정 여부.",
-        "holding": "임의로 인출하여 용도를 소명하지 못하거나 개인 채무 변제 등에 사용한 경우 불법영득의사가 인정될 수 있다.",
         "full_text": "【이 유】 상고이유를 판단한다. 타인의 재물을 보관하는 자가 위탁의 취지에 반하여 임의로 인출한 뒤 사용처를 합리적으로 소명하지 못하고 개인 채무 변제 등에 소비한 사정이 인정된다면 불법영득의사를 추단할 수 있다.",
         "detail_link": "",
     },
@@ -45,8 +45,8 @@ FALLBACK_CASES = [
         "court": "대법원",
         "date": "2021.09.16",
         "statute": "부정경쟁방지법 제2조 제2호, 제18조 제2항",
+        "holding": "[1] 영업비밀을 취득·사용하거나 제3자에게 누설하려는 부정한 이익 또는 손해 가해의 목적에 대한 증명 방법 및 피고인이 범의를 부인하는 경우의 판단 기준",
         "summary": "퇴직 직전 기술자료·데이터 반출 시 비밀관리성과 부정한 이익 목적 판단.",
-        "holding": "합리적 노력에 의해 비밀로 유지되고 경제적 가치를 가지는 정보라면 반출 경위·정황에 따라 목적을 추단할 수 있다.",
         "full_text": "【이 유】 상고이유를 판단한다. 영업비밀을 취득·사용하거나 제3자에게 누설하려는 부정한 이익 또는 손해 가해의 목적은 피고인이 이를 부인하는 경우 사물의 성질상 그와 상당한 관련성이 있는 간접사실 또는 정황사실을 증명하는 방법에 의하여 증명할 수밖에 없다.",
         "detail_link": "",
     },
@@ -82,17 +82,31 @@ def extract_keywords(text: str, limit: int = 6) -> list[str]:
     return seen
 
 
-def make_short_digest(case: dict, max_len: int = 220) -> str:
-    """처음 카드에 보여줄 핵심 요지 2~3문장만 깔끔하게 추립니다."""
-    base = (case.get("summary") or case.get("holding") or case.get("full_text") or "").strip()
-    base = re.sub(r"^\[?\d+\]?\s*", "", base)
-    if len(base) <= max_len:
-        return base
-    cut = base[:max_len]
-    last_period = cut.rfind(".")
-    if last_period > 80:
-        return cut[: last_period + 1]
-    return cut.rstrip() + "..."
+def summarize_holding(case: dict, max_len: int = 230) -> str:
+    """판결문의 '판시사항'을 최우선으로 삼아 핵심 쟁점·요지만 간결하게 추립니다."""
+    holding = (case.get("holding") or "").strip()
+    if holding:
+        # [1], [2] 여러 항이 있을 때 앞부분 핵심 쟁점 위주로 정리
+        cleaned = re.sub(r"\s+", " ", holding)
+        if len(cleaned) <= max_len:
+            return cleaned
+        # 두 번째 항목([2]) 앞에서 자르거나 문장 단위로 깔끔하게 절단
+        second_idx = cleaned.find("[2]")
+        if 60 <= second_idx <= max_len:
+            return cleaned[:second_idx].strip() + " (외 후속 판시사항)"
+        cut = cleaned[:max_len]
+        last_period = cut.rfind(".")
+        if last_period > 80:
+            return cut[: last_period + 1]
+        return cut.rstrip() + "..."
+
+    # 판시사항이 비어 있는 하급심 판례의 경우 판결요지/본문에서 보완
+    fallback = (case.get("summary") or case.get("full_text") or "").strip()
+    if not fallback:
+        return "판시사항 정보가 제공되지 않은 판례입니다."
+    if len(fallback) <= max_len:
+        return fallback
+    return fallback[:max_len].rstrip() + "..."
 
 
 def generate_search_queries(case_input: str) -> list[str]:
@@ -201,15 +215,11 @@ def fetch_law_prec_detail(oc: str, seq_no: str) -> dict:
             cleaned = re.sub(r"<[^>]+>", " ", raw)
             return re.sub(r"\s+", " ", cleaned).strip()
 
-        full_text = clean_tag("판례내용", preserve_breaks=True)
-        summary = clean_tag("판결요지")
-        holding = clean_tag("판시사항")
-
         return {
             "statute": clean_tag("참조조문") or "법제처 본문 참조",
-            "summary": summary,
-            "holding": holding,
-            "full_text": full_text,
+            "holding": clean_tag("판시사항"),
+            "summary": clean_tag("판결요지"),
+            "full_text": clean_tag("판례내용", preserve_breaks=True),
         }
     except Exception:
         return {}
@@ -247,15 +257,17 @@ def rerank_with_gemini_or_tfidf(
                 cand_lines.append(
                     f"[{idx}] {c.get('court')} {c.get('case_no')} | 사건명: {c.get('title')}\n"
                     f"참조조문: {c.get('statute')}\n"
-                    f"판시사항: {c.get('holding', '')[:300]}\n"
-                    f"판결요지: {c.get('summary', '')[:300]}"
+                    f"판시사항: {c.get('holding', '')[:350]}\n"
+                    f"판결요지: {c.get('summary', '')[:250]}"
                 )
 
             prompt = (
                 "당신은 법률·수사 실무자를 위한 판례 정밀 선별기입니다.\n"
-                "아래 [사건 개요]의 법적 쟁점과 [후보 판례 목록] 각 판례의 관련성을 0~100점으로 평가하세요.\n"
+                "아래 [사건 개요]의 법적 쟁점과 [후보 판례 목록] 각 판례의 관련성을 0~100점으로 평가하고, "
+                "해당 판례의 판시사항 핵심을 1~2문장으로 간결히 요약하세요.\n"
                 "- 쟁점이 전혀 다른 엉뚱한 판례는 20점 이하를 부여하세요.\n"
-                "- 반드시 JSON 배열 형식으로만 출력하세요. 예: [{\"idx\": 0, \"score\": 92}, {\"idx\": 2, \"score\": 75}]\n\n"
+                "- 반드시 JSON 배열 형식으로만 출력하세요. "
+                "예: [{\"idx\": 0, \"score\": 92, \"holding_digest\": \"판시사항 핵심 요약...\"}]\n\n"
                 f"[사건 개요]\n{case_input}\n\n"
                 f"[후보 판례 목록]\n" + "\n\n".join(cand_lines)
             )
@@ -266,16 +278,23 @@ def rerank_with_gemini_or_tfidf(
             raw_json = re.search(r"\[.*\]", res.text or "", re.DOTALL)
             if raw_json:
                 scored_list = json.loads(raw_json.group(0))
-                score_map = {
-                    int(item["idx"]): int(item["score"])
+                info_map = {
+                    int(item["idx"]): (
+                        int(item.get("score", 0)),
+                        str(item.get("holding_digest", "")).strip(),
+                    )
                     for item in scored_list
-                    if "idx" in item and "score" in item
+                    if "idx" in item
                 }
                 reranked = []
                 for idx, c in enumerate(candidates):
-                    rel_score = score_map.get(idx, 0)
+                    rel_score, ai_digest = info_map.get(idx, (0, ""))
                     if rel_score >= 30:
-                        reranked.append({**c, "score": f"{rel_score}점"})
+                        reranked.append({
+                            **c,
+                            "score": f"{rel_score}점",
+                            "holding_digest": ai_digest,
+                        })
                 reranked.sort(
                     key=lambda x: int(re.match(r"\d+", str(x["score"])).group(0)),
                     reverse=True,
@@ -285,7 +304,7 @@ def rerank_with_gemini_or_tfidf(
         except Exception:
             pass
 
-    return [{**c, "score": c["tfidf_score"]} for c in candidates[:top_k]]
+    return [{**c, "score": c["tfidf_score"], "holding_digest": ""} for c in candidates[:top_k]]
 
 
 def build_rule_based_summary(case_input: str, matched_cases: list[dict]) -> str:
@@ -295,11 +314,11 @@ def build_rule_based_summary(case_input: str, matched_cases: list[dict]) -> str:
         + (", ".join(f"`{k}`" for k in input_kws) if input_kws else "핵심 키워드 추출 제한")
     ]
     if matched_cases:
-        lines.append("**2. 상위 판례 대조 요약**")
+        lines.append("**2. 상위 판례 판시사항 대조**")
         for c in matched_cases:
             lines.append(
                 f"- **{c.get('court', '')} {c.get('case_no', '')}** ({c.get('title', '')})\n"
-                f"  - 핵심 요지: {make_short_digest(c, 180)}"
+                f"  - 판시사항 요지: {summarize_holding(c, 180)}"
             )
     return "\n\n".join(lines)
 
@@ -315,7 +334,7 @@ def analyze_with_gemini(case_input: str, matched_cases: list[dict]) -> str:
                 f"[{c.get('court', '')} {c.get('case_no', '')} / {c.get('date', '')}] {c.get('title', '')}\n"
                 f"- 참조조문: {c.get('statute', '')}\n"
                 f"- 판시사항: {c.get('holding', '')[:600]}\n"
-                f"- 판결요지: {c.get('summary', '')[:600]}"
+                f"- 판결요지: {c.get('summary', '')[:500]}"
                 for c in matched_cases
             ]
         )
@@ -345,7 +364,7 @@ st.set_page_config(
     layout="wide",
 )
 st.title("사건 내용 기반 판례 검색기")
-st.caption("핵심 요지를 먼저 간결하게 확인하고, 필요한 판례만 펼쳐서 전문을 열람할 수 있습니다.")
+st.caption("판결문의 판시사항 요지를 먼저 간결하게 확인하고, 필요한 판례만 펼쳐서 전문을 열람할 수 있습니다.")
 
 with st.sidebar:
     st.header("검색 옵션 설정")
@@ -360,7 +379,7 @@ with st.sidebar:
     use_fallback = st.checkbox("API 결과 없을 시 샘플 판례 표시", value=False)
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v1.4 · 요지 우선 뷰")
+    st.caption("**Built by kimjeongki**\nCase-RAG v1.5 · 판시사항 요약 뷰")
 
 raw_input = st.text_area(
     "사건 개요(사실관계, 혐의·쟁점, 피의자 변소 취지 등)를 입력하세요",
@@ -387,7 +406,7 @@ if st.button("관련 판례 검색", type="primary"):
             else generate_search_queries(processed_input)
         )
 
-        with st.spinner("법제처 판례 본문 검색 및 핵심 요지 정리 중..."):
+        with st.spinner("법제처 판례 검색 및 판시사항 요지 정리 중..."):
             dedup_map = {}
             last_err = ""
 
@@ -413,8 +432,8 @@ if st.button("관련 판례 검색", type="primary"):
                 enriched_cases.append({
                     **item,
                     "statute": detail.get("statute", ""),
-                    "summary": detail.get("summary", ""),
                     "holding": detail.get("holding", ""),
+                    "summary": detail.get("summary", ""),
                     "full_text": detail.get("full_text", ""),
                 })
 
@@ -457,7 +476,7 @@ if result:
         st.warning("입력하신 사안의 쟁점과 부합하는 판례를 찾지 못했습니다. 사이드바에 핵심 죄명/조문 키워드를 직접 입력해 보세요.")
 
     st.divider()
-    st.subheader("선별된 유사 판례 (핵심 요지)")
+    st.subheader("선별된 유사 판례 (판시사항 요지)")
     if result["matched"]:
         for c in result["matched"]:
             with st.container(border=True):
@@ -468,17 +487,17 @@ if result:
                     f"적합도: {c.get('score', 0)}"
                 )
 
-                # 기본 화면에서는 짧은 핵심 요지만 간결하게 표시
-                digest = make_short_digest(c, max_len=240)
-                st.write(f"**핵심 요지:** {digest or '요지 정보가 제공되지 않은 판례입니다.'}")
+                # 기본 화면: 판시사항 핵심 요약만 표시
+                holding_summary = c.get("holding_digest") or summarize_holding(c, max_len=230)
+                st.write(f"**판시사항 요지:** {holding_summary}")
 
-                # 클릭 시에만 판시사항·요지 전문·주문/이유 본문 열람
-                with st.expander("📄 판시사항 및 판례 전문 펼쳐보기"):
+                # 클릭 시에만 판시사항 원문 전체, 판결요지, 주문·이유 전문 열람
+                with st.expander("📄 판시사항 원문 · 판결요지 · 판례 전문 펼쳐보기"):
                     if c.get("holding"):
-                        st.markdown("**[판시사항]**")
+                        st.markdown("**[판시사항 원문]**")
                         st.write(c["holding"])
                     if c.get("summary"):
-                        st.markdown("**[판결요지 전문]**")
+                        st.markdown("**[판결요지]**")
                         st.write(c["summary"])
                     if c.get("full_text"):
                         st.markdown("**[판례 본문 (주문·이유)]**")
