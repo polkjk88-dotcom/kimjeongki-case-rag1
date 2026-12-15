@@ -35,6 +35,8 @@ ACCESS_CODES_JSON = get_secret("APP_ACCESS_CODES_JSON")
 USAGE_LOG_WEBHOOK_URL = get_secret("USAGE_LOG_WEBHOOK_URL")
 NAVER_CLIENT_ID = get_secret("NAVER_CLIENT_ID")
 NAVER_CLIENT_SECRET = get_secret("NAVER_CLIENT_SECRET")
+GOOGLE_CSE_API_KEY = get_secret("GOOGLE_CSE_API_KEY")
+GOOGLE_CSE_CX = get_secret("GOOGLE_CSE_CX")
 
 FALLBACK_CASES = [
     {
@@ -324,11 +326,68 @@ def search_naver_blog_cases(query: str, display: int = 5) -> list[dict]:
             scored_items.append((
                 quality_score,
                 {
+                    "source": "네이버 블로그",
                     "title": title,
                     "description": desc,
                     "link": link,
                     "blogger": blogger,
                     "postdate": postdate,
+                    "extracted_case_no": extracted_no,
+                },
+            ))
+
+        scored_items.sort(key=lambda x: x[0], reverse=True)
+        return [item for _, item in scored_items[:3]]
+    except Exception:
+        return []
+
+
+def search_google_cse_cases(query: str, num: int = 5) -> list[dict]:
+    """Google Custom Search API(Programmable Search Engine)로 웹/블로그/법률 칼럼 판례 해설을 조회합니다."""
+    if not (GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX):
+        return []
+
+    url = "https://www.googleapis.com/customsearch/v1"
+    params = {
+        "key": GOOGLE_CSE_API_KEY,
+        "cx": GOOGLE_CSE_CX,
+        "q": f"{query} 판례",
+        "num": min(max(1, num), 10),
+        "lr": "lang_ko",
+    }
+    try:
+        resp = requests.get(url, params=params, timeout=10)
+        resp.raise_for_status()
+        raw_items = resp.json().get("items", [])
+
+        scored_items = []
+        seen_links = set()
+        for it in raw_items:
+            link = (it.get("link") or "").strip()
+            if not link or link in seen_links:
+                continue
+            seen_links.add(link)
+
+            title = re.sub(r"\s+", " ", (it.get("title") or "")).strip()
+            desc = re.sub(r"\s+", " ", (it.get("snippet") or "")).strip()
+            display_link = (it.get("displayLink") or "").strip()
+
+            combined = f"{title} {desc}"
+            case_match = re.search(r"\b\d{2,4}[가-힣]{1,3}\d{2,7}\b", combined)
+            extracted_no = case_match.group(0) if case_match else ""
+
+            ad_hits = sum(1 for w in AD_PENALTY_WORDS if w in combined)
+            quality_score = (2 if extracted_no else 0) - (ad_hits * 2)
+
+            scored_items.append((
+                quality_score,
+                {
+                    "source": "구글 웹/블로그",
+                    "title": title,
+                    "description": desc,
+                    "link": link,
+                    "blogger": display_link,
+                    "postdate": "",
                     "extracted_case_no": extracted_no,
                 },
             ))
@@ -515,10 +574,10 @@ def analyze_conversational_response(
 
         blog_block = ""
         if blog_notes:
-            blog_block = "[보조 참고용 네이버 블로그 해설 요약]\n" + "\n".join(
+            blog_block = "[보조 참고용 웹·블로그 해설 요약]\n" + "\n".join(
                 [
-                    f"- {b.get('title', '')} ({b.get('blogger', '')}): {b.get('description', '')[:160]}"
-                    for b in blog_notes[:3]
+                    f"- [{b.get('source', '웹')}] {b.get('title', '')} ({b.get('blogger', '')}): {b.get('description', '')[:160]}"
+                    for b in blog_notes[:4]
                 ]
             )
 
@@ -534,7 +593,7 @@ def analyze_conversational_response(
             "당신은 제미나이나 챗GPT처럼 자연스럽고 명확하게 대화하는 법률·판례 리서치 어시스턴트입니다.\n"
             "딱딱한 양식 나열보다 실무자와 대화하듯 매끄럽게 설명하되, 핵심 법리와 판례 근거는 정확히 짚어 주세요.\n"
             "반드시 아래 '검색·선별된 공식 판례'에 포함된 사건번호만 인용하고, 없는 판례나 사건번호를 지어내지 마세요.\n"
-            "블로그 요약은 보조 참고 힌트로만 다루고, 공식 판례 판시사항을 최우선으로 삼으세요.\n\n"
+            "웹·블로그 요약은 보조 참고 힌트로만 다루고, 공식 판례 판시사항을 최우선으로 삼으세요.\n\n"
             f"{issue_text}"
             f"[최근 대화]\n{history_text}\n\n"
             f"{cases_block}\n\n"
@@ -598,11 +657,20 @@ def render_case_cards(cases: list[dict], turn_id: int) -> None:
 def render_blog_notes(blog_notes: list[dict]) -> None:
     if not blog_notes:
         return
-    with st.expander("📝 참고용 네이버 블로그 판례 해설 글 보기 (보조 자료)"):
-        st.caption("공식 판결문이 아닌 블로그 해설 글이므로 원문 판례와 함께 참고해 주세요.")
+    with st.expander("📝 참고용 웹·블로그 판례 해설 글 보기 (보조 자료)"):
+        st.caption("공식 판결문이 아닌 블로그·법률 칼럼 해설 글이므로 원문 판례와 함께 참고해 주세요.")
         for b in blog_notes:
-            st.markdown(f"- **[{b.get('title', '제목 없음')}]({b.get('link', '')})**")
-            meta_bits = [x for x in [b.get("blogger"), b.get("postdate"), f"추출 사건번호: {b.get('extracted_case_no')}" if b.get("extracted_case_no") else ""] if x]
+            src_tag = f"[{b.get('source')}] " if b.get("source") else ""
+            st.markdown(f"- **{src_tag}[{b.get('title', '제목 없음')}]({b.get('link', '')})**")
+            meta_bits = [
+                x
+                for x in [
+                    b.get("blogger"),
+                    b.get("postdate"),
+                    f"추출 사건번호: {b.get('extracted_case_no')}" if b.get("extracted_case_no") else "",
+                ]
+                if x
+            ]
             if meta_bits:
                 st.caption(" | ".join(meta_bits))
             if b.get("description"):
@@ -681,6 +749,10 @@ with st.sidebar:
         "네이버 블로그 보조 검색: "
         + ("**활성**" if (NAVER_CLIENT_ID and NAVER_CLIENT_SECRET) else "**키 미설정**")
     )
+    st.caption(
+        "구글 맞춤 검색(CSE): "
+        + ("**활성**" if (GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX) else "**키 미설정**")
+    )
 
     logs = st.session_state.get("usage_logs", [])
     search_count = sum(1 for x in logs if x.get("event") == "search")
@@ -692,7 +764,7 @@ with st.sidebar:
                 st.text(f"[{item['time']}] {item['user']} · {item['event']} · {item['detail']}")
 
     st.divider()
-    st.caption("**Built by kimjeongki**\nCase-RAG v2.1 · 대화형 쟁점 분석·판시사항·블로그 보조")
+    st.caption("**Built by kimjeongki**\nCase-RAG v2.2 · 대화형 쟁점 분석·판시사항·네이버/구글 보조")
 
 top_col1, top_col2 = st.columns([5, 1])
 with top_col1:
@@ -747,7 +819,7 @@ if user_prompt:
                 "blog_notes": [],
             })
         else:
-            with st.spinner("쟁점 파악, 판례 판시사항 및 블로그 해설 검토 중..."):
+            with st.spinner("쟁점 파악, 공식 판례 판시사항 및 웹·블로그 해설 검토 중..."):
                 plan = plan_search_from_chat(masked_prompt, st.session_state["messages"])
                 issues = plan.get("issues", [])
                 queries = plan.get("queries", [])
@@ -772,25 +844,34 @@ if user_prompt:
                             if key and key not in dedup_map:
                                 dedup_map[key] = item
 
+                    web_seen = set()
                     if NAVER_CLIENT_ID and NAVER_CLIENT_SECRET:
-                        blog_seen = set()
                         for bq in queries[:2]:
                             for b_item in search_naver_blog_cases(bq, display=5):
                                 b_link = b_item.get("link")
-                                if b_link and b_link not in blog_seen:
-                                    blog_seen.add(b_link)
+                                if b_link and b_link not in web_seen:
+                                    web_seen.add(b_link)
                                     blog_notes.append(b_item)
-                        blog_notes = blog_notes[:4]
 
-                        # 블로그에서 뽑힌 사건번호가 있으면 법제처 공식 판례도 역조회
-                        for b_item in blog_notes:
-                            ext_no = b_item.get("extracted_case_no")
-                            if ext_no:
-                                extra_list, _ = search_law_prec_list(LAW_OC, ext_no, display=3)
-                                for item in extra_list:
-                                    key = item.get("seq_no") or item.get("case_no")
-                                    if key and key not in dedup_map:
-                                        dedup_map[key] = item
+                    if GOOGLE_CSE_API_KEY and GOOGLE_CSE_CX:
+                        for gq in queries[:2]:
+                            for g_item in search_google_cse_cases(gq, num=5):
+                                g_link = g_item.get("link")
+                                if g_link and g_link not in web_seen:
+                                    web_seen.add(g_link)
+                                    blog_notes.append(g_item)
+
+                    blog_notes = blog_notes[:5]
+
+                    # 네이버·구글 검색 결과에서 뽑힌 사건번호가 있으면 법제처 공식 판례 역조회
+                    for b_item in blog_notes:
+                        ext_no = b_item.get("extracted_case_no")
+                        if ext_no:
+                            extra_list, _ = search_law_prec_list(LAW_OC, ext_no, display=3)
+                            for item in extra_list:
+                                key = item.get("seq_no") or item.get("case_no")
+                                if key and key not in dedup_map:
+                                    dedup_map[key] = item
 
                     candidates_raw = list(dedup_map.values())
                     if criminal_focus and candidates_raw:
